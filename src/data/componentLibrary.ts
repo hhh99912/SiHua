@@ -769,15 +769,39 @@ export const COMPONENT_DEFINITIONS: ComponentDefinition[] = [
     defaultData: { mapping: {} }
   },
   {
-    type: 'ind-matrix',
+    type: 'metric-yx-board',
     category: 'status',
-    name: '全站测点状态矩阵',
-    nameEn: 'Full Station Status Matrix',
-    iconName: 'Layers',
-    description: '全站所有间隔遥信遥测运行状态矩阵看板',
-    defaultWidth: 320,
-    defaultHeight: 180,
-    defaultStyle: {},
+    name: '遥信光子牌表格',
+    nameEn: 'YX Annunciator Board',
+    iconName: 'Table2',
+    description: '多行多列等尺寸遥信光子牌矩阵，支持设置分合颜色、光子牌内间距、编辑文字与批量关联遥信测点',
+    defaultWidth: 520,
+    defaultHeight: 240,
+    defaultStyle: {
+      fill: '#000000',
+      stroke: '#000000',
+      strokeWidth: 1,
+      textColor: '#ffffff',
+      fontSize: 25
+    },
+    defaultCustomProps: {
+      rows: 4,
+      cols: 3,
+      showHeader: false,
+      tileGap: 0,
+      colHeaders: ['光子牌 1', '光子牌 2', '光子牌 3'],
+      colWidths: [173, 173, 173],
+      cells: [
+        [{ mode: 'point', category: 'yx' }, { mode: 'point', category: 'yx' }, { mode: 'point', category: 'yx' }],
+        [{ mode: 'point', category: 'yx' }, { mode: 'point', category: 'yx' }, { mode: 'point', category: 'yx' }],
+        [{ mode: 'point', category: 'yx' }, { mode: 'point', category: 'yx' }, { mode: 'point', category: 'yx' }],
+        [{ mode: 'point', category: 'yx' }, { mode: 'point', category: 'yx' }, { mode: 'point', category: 'yx' }]
+      ],
+      yxOnColor: '#dc2626',
+      yxOnTextColor: '#ffffff',
+      yxOffColor: '#15803d',
+      yxOffTextColor: '#ffffff'
+    },
     defaultData: { mapping: {} }
   },
 
@@ -791,12 +815,12 @@ export const COMPONENT_DEFINITIONS: ComponentDefinition[] = [
     nameEn: 'Pure Digital Telemetry Metric',
     iconName: 'Binary',
     description: '纯净浮点数遥测数值，零边距极简等宽数码呈现，支持小数位数、固定字号与测点映射',
-    defaultWidth: 72,
-    defaultHeight: 26,
+    defaultWidth: 96,
+    defaultHeight: 34,
     defaultStyle: {
       decimals: 2,
       trimZeros: true,
-      fontSize: 20,
+      fontSize: 25,
       textColor: '#00f2ff',
       fill: 'transparent',
       stroke: 'transparent',
@@ -812,20 +836,37 @@ export const COMPONENT_DEFINITIONS: ComponentDefinition[] = [
     defaultData: { mapping: {} }
   },
   {
-    type: 'metric-flipper',
+    type: 'metric-data-table',
     category: 'metrics',
-    name: '翻牌式数字计数器',
-    nameEn: 'Digital Flipper Counter',
-    iconName: 'Binary',
-    description: '工业电子LED数字数码管翻牌器，适用于累计发电量、运行时长与报警数',
-    defaultWidth: 80,
-    defaultHeight: 28,
+    name: '遥测电度表格',
+    nameEn: 'Telemetry & Energy Data Table',
+    iconName: 'Table2',
+    description: '多行多列遥测/电度数据表格，支持自定义行列、表头、列宽与批量测点关联',
+    defaultWidth: 520,
+    defaultHeight: 240,
     defaultStyle: {
-      decimals: 0,
-      fontSize: 22,
-      textColor: '#00f2ff',
-      fill: 'transparent',
-      textAlign: 'center'
+      fill: '#000000',
+      stroke: '#000000',
+      strokeWidth: 1,
+      textColor: '#ffffff',
+      fontSize: 25,
+      decimals: 2,
+      trimZeros: true
+    },
+    defaultCustomProps: {
+      rows: 4,
+      cols: 3,
+      showHeader: true,
+      colHeaders: ['测点名称', '实时数值', '单位'],
+      colWidths: [200, 200, 120],
+      cells: [
+        [{ mode: 'text', text: 'A相电流' }, { mode: 'point' }, { mode: 'text', text: 'A' }],
+        [{ mode: 'text', text: 'B相电流' }, { mode: 'point' }, { mode: 'text', text: 'A' }],
+        [{ mode: 'text', text: 'C相电流' }, { mode: 'point' }, { mode: 'text', text: 'A' }],
+        [{ mode: 'text', text: '有功功率' }, { mode: 'point' }, { mode: 'text', text: 'kW' }]
+      ],
+      decimals: 2,
+      trimZeros: true
     },
     defaultData: { mapping: {} }
   },
@@ -875,21 +916,6 @@ export const COMPONENT_DEFINITIONS: ComponentDefinition[] = [
     },
     defaultData: { mapping: {} }
   },
-  {
-    type: 'metric-countdown',
-    category: 'metrics',
-    name: '安全运行时长计',
-    nameEn: 'Runtime Counter',
-    iconName: 'Timer',
-    description: '纯净安全无故障累计运行天数与时钟显示',
-    defaultWidth: 200,
-    defaultHeight: 44,
-    defaultStyle: {
-      textColor: '#00f2ff',
-      fill: 'transparent'
-    },
-    defaultData: { mapping: {} }
-  },
 
   // ==========================================
   // 4. Industrial SCADA & Media (工控/SCADA)
@@ -931,10 +957,10 @@ export const COMPONENT_DEFINITIONS: ComponentDefinition[] = [
   {
     type: 'chart-realtime-curve',
     category: 'charts',
-    name: '实时曲线',
-    nameEn: 'Realtime Curve',
+    name: '今日曲线',
+    nameEn: 'Today Curve',
     iconName: 'LineChart',
-    description: '工业级多测点实时曲线，支持同时关联多个遥测(YC)或电度(DD)测点，时序连续采样，风格与预览实时曲线一致',
+    description: '工业级多测点今日曲线，支持同时关联多个遥测(YC)或电度(DD)测点，完整展示今日0点至24点历史采样曲线，运行时每分钟自动刷新',
     defaultWidth: 420,
     defaultHeight: 240,
     defaultStyle: {
@@ -943,15 +969,15 @@ export const COMPONENT_DEFINITIONS: ComponentDefinition[] = [
       textColor: '#ffffff'
     },
     defaultCustomProps: {
-      title: '实时曲线',
+      title: '今日曲线',
       unit: '',
-      timeWindow: 10,
-      sampleInterval: 1,
+      timePace: 300,
+      axisFontSize: 12,
       smooth: true,
       showArea: false,
-      showLegend: false,
+      showLegend: true,
       points: [
-        { id: 101, name: 'A相电流', category: 'yc', color: '#ffffff', unit: 'A', facName: '示范站', bayName: '10kV进线', devName: '测控装置' }
+        { id: 62000001, name: 'A相电流', category: 'yc', color: '#00f2ff', unit: 'A', facName: '示范站', bayName: '10kV进线', devName: '测控装置' }
       ]
     },
     defaultData: { mapping: {} }
@@ -981,58 +1007,6 @@ export const COMPONENT_DEFINITIONS: ComponentDefinition[] = [
         { id: 101, name: 'A相电流', category: 'yc', color: '#00f2ff', unit: 'A', facName: '示范站', bayName: '10kV进线', devName: '测控装置' }
       ]
     },
-    defaultData: { mapping: {} }
-  },
-  {
-    type: 'chart-line',
-    category: 'charts',
-    name: '实时负荷折线趋势图',
-    nameEn: 'Live Load Trend Line Chart',
-    iconName: 'LineChart',
-    description: 'ECharts驱动的24小时有功/无功负荷实时曲线，支持平滑拟合与渐变面积',
-    defaultWidth: 340,
-    defaultHeight: 220,
-    defaultStyle: {
-      stroke: '#00f2ff'
-    },
-    defaultData: { mapping: {} }
-  },
-  {
-    type: 'chart-bar',
-    category: 'charts',
-    name: '能耗分布柱状图',
-    nameEn: 'Energy Bar Chart',
-    iconName: 'BarChart3',
-    description: '各回路分项用电量与峰平谷对比柱状图，支持立体柱体与多系列堆叠',
-    defaultWidth: 340,
-    defaultHeight: 220,
-    defaultStyle: {
-      stroke: '#00e5a3'
-    },
-    defaultData: { mapping: {} }
-  },
-  {
-    type: 'chart-pie',
-    category: 'charts',
-    name: '负荷占比环形饼图',
-    nameEn: 'Load Proportion Pie Chart',
-    iconName: 'PieChart',
-    description: '高精环形与玫瑰饼图，展示变压器负载率、动力照明空调能耗配比',
-    defaultWidth: 300,
-    defaultHeight: 220,
-    defaultStyle: {},
-    defaultData: { mapping: {} }
-  },
-  {
-    type: 'chart-gauge',
-    category: 'charts',
-    name: '功率因数 / 频率仪表盘',
-    nameEn: 'Power Factor Gauge',
-    iconName: 'Gauge',
-    description: '汽车仪表级指针仪表盘，刻度发光，精确监控电网频率与CosΦ',
-    defaultWidth: 240,
-    defaultHeight: 200,
-    defaultStyle: {},
     defaultData: { mapping: {} }
   },
 

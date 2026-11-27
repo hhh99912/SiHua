@@ -225,6 +225,17 @@ const handleSaveCurrentToDisk = async () => {
     if (res.success) {
       statusMessage.value = `成功保存当前工程「${currentActiveScreen.value.name}」至 graph/${res.filename || ''}！`;
       statusType.value = 'success';
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const ch = new BroadcastChannel('scada-screens-sync');
+          ch.postMessage({
+            type: 'screen-saved',
+            screenId: currentActiveScreen.value.id,
+            screenName: currentActiveScreen.value.name
+          });
+          ch.close();
+        }
+      } catch {}
       await refreshConfig();
     } else {
       statusMessage.value = res.error || '保存当前工程失败';

@@ -3,8 +3,8 @@ import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import * as echarts from 'echarts';
 import { Play, Pause, RotateCcw, X, Maximize2, Minimize2 } from 'lucide-vue-next';
 import { ScreenComponent, DatasetItem } from '../types';
-import { getFastLiveYc, findScadaPointDef, scadaFacilities } from '../utils/scadaClient';
-import { getComponentLiveNumericValue } from '../utils/scadaResolver';
+import { getFastLiveYc, getFastLiveDd, findScadaPointDef, scadaFacilities } from '../utils/scadaClient';
+import { getComponentLiveNumericValue, resolveComponentDisplayPointId } from '../utils/scadaResolver';
 
 interface Props {
   visible: boolean;
@@ -28,7 +28,10 @@ const resolvedPointInfo = computed(() => {
   let deviceId: string | number | null = mapping.deviceId || null;
   let unit = mapping.unit || customProps.unit || comp.style?.unit || '';
 
-  if (mapping.pointId) {
+  const effective = resolveComponentDisplayPointId(comp);
+  if (effective.pointId > 0) {
+    pointId = effective.pointId;
+  } else if (mapping.pointId) {
     pointId = Number(mapping.pointId);
   } else if (mapping.valueKey) {
     const m = String(mapping.valueKey).match(/^(?:([A-Za-z0-9_-]+)_)?(YC|YX|YK|YT|DD)_(\d+)/i);
@@ -271,7 +274,7 @@ const fetchSample = (): number => {
   const pId = resolvedPointInfo.value.pointId;
   let val: number | undefined = undefined;
   if (pId) {
-    const raw = getFastLiveYc(pId);
+    const raw = getFastLiveYc(pId) ?? getFastLiveDd(pId);
     if (typeof raw === 'number' && !isNaN(raw)) {
       val = raw;
     }
@@ -316,8 +319,10 @@ const initChart = () => {
     chartInstance = null;
   }
 
+  const modalFontFamily = '"Noto Sans CJK SC", "WenQuanYi Micro Hei", "Liberation Sans", sans-serif';
+
   chartInstance = echarts.init(chartRef.value, undefined, {
-    renderer: 'canvas'
+    renderer: 'svg'
   });
 
   const option: echarts.EChartsOption = {
@@ -326,6 +331,9 @@ const initChart = () => {
     animation: false,
     animationDuration: 0,
     animationDurationUpdate: 0,
+    textStyle: {
+      fontFamily: modalFontFamily
+    },
     grid: {
       top: 28,
       right: 30,
@@ -341,15 +349,16 @@ const initChart = () => {
       padding: [8, 12],
       textStyle: {
         color: '#ffffff',
-        fontSize: 13
+        fontSize: 13,
+        fontFamily: modalFontFamily
       },
       formatter: (params: any) => {
         if (!params || !params[0]) return '';
         const item = params[0];
         const u = resolvedPointInfo.value.unit;
-        return `<div style="font-family:sans-serif;line-height:1.5;color:#ffffff;">
+        return `<div style="line-height:1.5;color:#ffffff;">
           <div style="color:#d4d4d4;font-size:12px;margin-bottom:3px;">时间: ${item.name}</div>
-          <div style="color:#ffffff;font-weight:700;font-size:16px;font-family:monospace;">${item.value}${u ? ' ' + u : ''}</div>
+          <div style="color:#ffffff;font-weight:600;font-size:15px;">${item.value}${u ? ' ' + u : ''}</div>
         </div>`;
       }
     },
@@ -364,8 +373,8 @@ const initChart = () => {
         // 亮白色坐标轴字体
         color: '#ffffff',
         fontSize: 12,
-        fontFamily: 'monospace',
-        fontWeight: '500'
+        fontFamily: modalFontFamily,
+        fontWeight: 'normal'
       },
       splitLine: {
         show: true,
@@ -382,8 +391,8 @@ const initChart = () => {
         // 亮白色坐标轴字体
         color: '#ffffff',
         fontSize: 12,
-        fontFamily: 'monospace',
-        fontWeight: '500',
+        fontFamily: modalFontFamily,
+        fontWeight: 'normal',
         formatter: (val: number) => {
           const u = resolvedPointInfo.value.unit;
           return u ? `${val} ${u}` : String(val);
@@ -500,7 +509,7 @@ onBeforeUnmount(() => {
     <!-- 弹窗容器：可拖拽、可拉伸、可最大化、亮白字体、纯黑背景 -->
     <div
       ref="modalRef"
-      class="pointer-events-auto absolute bg-black text-white rounded-lg border border-neutral-700 shadow-2xl flex flex-col overflow-hidden"
+      class="scada-modal-body pointer-events-auto absolute bg-black text-white rounded-lg border border-neutral-700 shadow-2xl flex flex-col overflow-hidden"
       :style="isMaximized ? {
         left: '8px',
         top: '8px',
@@ -522,7 +531,7 @@ onBeforeUnmount(() => {
       >
         <!-- 顶栏点名称：大而亮的纯白色文字 (厂站名-间隔-设备-点号) -->
         <div class="flex items-center min-w-0 pr-3">
-          <span class="text-sm sm:text-base font-bold text-white tracking-normal truncate drop-shadow-xs">
+          <span class="text-[15px] font-semibold text-white truncate">
             {{ resolvedPointInfo.title }}
           </span>
         </div>
@@ -531,7 +540,7 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-1.5 shrink-0">
           <button
             @click="toggleRunning"
-            class="px-2.5 py-1 rounded text-xs font-semibold border border-neutral-600 bg-neutral-900 hover:bg-neutral-800 text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+            class="px-2.5 py-1 rounded text-[13px] font-medium border border-neutral-600 bg-neutral-900 hover:bg-neutral-800 text-white flex items-center gap-1.5 transition-colors cursor-pointer"
             :title="isRunning ? '暂停采样' : '继续采样'"
           >
             <component :is="isRunning ? Pause : Play" class="w-3.5 h-3.5" />
@@ -540,7 +549,7 @@ onBeforeUnmount(() => {
 
           <button
             @click="clearData"
-            class="px-2.5 py-1 rounded text-xs font-semibold border border-neutral-600 bg-neutral-900 hover:bg-neutral-800 text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+            class="px-2.5 py-1 rounded text-[13px] font-medium border border-neutral-600 bg-neutral-900 hover:bg-neutral-800 text-white flex items-center gap-1.5 transition-colors cursor-pointer"
             title="清空当前已记录数据"
           >
             <RotateCcw class="w-3.5 h-3.5" />

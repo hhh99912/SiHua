@@ -26,7 +26,6 @@ import {
 } from 'lucide-vue-next';
 import {
   fetchScadaWarnConfig,
-  fetchScadaWarnRealtime,
   ackScadaWarn,
   ackAllScadaWarn,
   globalUnconfirmedAlarmCount,
@@ -56,8 +55,10 @@ import {
   pollRealtimeAlarmsOnce,
   restartRealtimePollingTimer,
   setOnNewAlarmsHook,
-  playAlarmBeepSound
+  playAlarmBeepSound,
+  applyLocalAlarmAck
 } from '../utils/realtimeAlarmStore';
+import { currentUser } from '../utils/auth';
 
 interface Props {
   visible?: boolean;
@@ -498,7 +499,9 @@ const alarmTabStats = computed(() => {
     if (isUnack) totalUnack++;
 
     const itemTabs = item.tabs;
+    let countedTabs = false;
     if (Array.isArray(itemTabs) && itemTabs.length > 0) {
+      countedTabs = true;
       for (let k = 0; k < itemTabs.length; k++) {
         const tab = itemTabs[k];
         if (counts[tab] !== undefined) {
@@ -506,7 +509,15 @@ const alarmTabStats = computed(() => {
           if (isUnack) unackCounts[tab]++;
         }
       }
-    } else {
+      if (
+        (item.type === 8 || item.type === 9 || item.type_name === '遥控' || item.type_name === '遥调') &&
+        !itemTabs.includes('遥控')
+      ) {
+        counts['遥控']++;
+        if (isUnack) unackCounts['遥控']++;
+      }
+    }
+    if (!countedTabs) {
       for (let j = 0; j < SCADA_WARN_TAB_NAMES.length; j++) {
         const tab = SCADA_WARN_TAB_NAMES[j];
         if (checkAlarmMatchesTab(item, tab)) {
@@ -593,7 +604,7 @@ const filteredAlarms = computed(() => {
       continue;
     }
 
-    // 3. 快速关键词检索 (可选)
+    // 3. 快速关键词检索 (可选，兼容“遥调”匹配“遥控”分类)
     if (q) {
       const match = (item.content && item.content.toLowerCase().includes(q)) ||
         (item.full_text && item.full_text.toLowerCase().includes(q)) ||
@@ -602,7 +613,8 @@ const filteredAlarms = computed(() => {
         (item.dev_name && item.dev_name.toLowerCase().includes(q)) ||
         (item.key_name && item.key_name.toLowerCase().includes(q)) ||
         (item.type_name && item.type_name.toLowerCase().includes(q)) ||
-        (item.status_desc && item.status_desc.toLowerCase().includes(q));
+        (item.status_desc && item.status_desc.toLowerCase().includes(q)) ||
+        (q === '遥调' && (item.type === 9 || item.type_name === '遥控'));
       if (!match) continue;
     }
 
@@ -693,41 +705,45 @@ const toggleSelectAll = () => {
   }
 };
 
-// 单条告警确认 (对位复归) - 极速原位修改，0 垃圾分配
+const getOperatorName = (): string => {
+  return currentUser.value?.username || currentUser.value?.name || 'web_user';
+};
+
+// 单条告警确认 (对位复归) - 不可变更新冻结对象并同步统计与 Tab 状态
 const acknowledgeItem = async (item: ScadaRealtimeWarnItem) => {
   if (item.confirm === 1) return;
   try {
-    const res = await ackScadaWarn({ seq_id: item.seq_id });
+    const res = await ackScadaWarn({
+      seq_id: item.seq_id,
+      operator: getOperatorName()
+    });
     if (res.success) {
-      item.confirm = 1;
-      item.confirm_desc = '已确认';
-      alarms.value = [...alarms.value];
+      applyLocalAlarmAck([item.seq_id]);
       updateGlobalUnconfirmedCount();
+    } else {
+      console.warn('单条确认返回失败:', res.error);
     }
   } catch (err) {
     console.warn('单条确认失败:', err);
   }
 };
 
-// 批量确认选中的告警 - 极速原位修改
+// 批量确认选中的告警 - 不可变更新冻结对象、清空勾选并同步统计与 Tab 状态
 const handleAcknowledgeSelected = async () => {
   if (selectedAlarmIds.value.size === 0) return;
   const ids = Array.from(selectedAlarmIds.value);
   isAcking.value = true;
   try {
-    const res = await ackScadaWarn({ seq_ids: ids });
+    const res = await ackScadaWarn({
+      seq_ids: ids,
+      operator: getOperatorName()
+    });
     if (res.success) {
-      const selSet = selectedAlarmIds.value;
-      const list = alarms.value;
-      for (let i = 0; i < list.length; i++) {
-        if (selSet.has(list[i].seq_id)) {
-          list[i].confirm = 1;
-          list[i].confirm_desc = '已确认';
-        }
-      }
-      selectedAlarmIds.value.clear();
-      alarms.value = [...list];
+      applyLocalAlarmAck(ids);
+      selectedAlarmIds.value = new Set();
       updateGlobalUnconfirmedCount();
+    } else {
+      console.warn('批量确认返回失败:', res.error);
     }
   } catch (err) {
     console.warn('批量确认失败:', err);
@@ -736,22 +752,19 @@ const handleAcknowledgeSelected = async () => {
   }
 };
 
-// 确认全部 (一键对位复归) - 核心优化：原位更新 confirm，杜绝 2000 个对象的二次重塑与冻结，耗时从 800ms 降至 0.1ms
+// 确认全部 (一键对位复归) - 全量不可变更新缓存中所有未确认记录，同步统计与全部 Tab 状态
 const handleAcknowledgeAll = async () => {
   isAcking.value = true;
   try {
-    const res = await ackAllScadaWarn();
+    const res = await ackAllScadaWarn({
+      operator: getOperatorName()
+    });
     if (res.success) {
-      const list = alarms.value;
-      for (let i = 0; i < list.length; i++) {
-        if (list[i].confirm === 0) {
-          list[i].confirm = 1;
-          list[i].confirm_desc = '已确认';
-        }
-      }
-      selectedAlarmIds.value.clear();
-      alarms.value = [...list];
+      applyLocalAlarmAck();
+      selectedAlarmIds.value = new Set();
       updateGlobalUnconfirmedCount();
+    } else {
+      console.warn('全量确认返回失败:', res.error);
     }
   } catch (err) {
     console.warn('全量确认失败:', err);
@@ -798,11 +811,42 @@ const closeContextMenu = () => {
   showOptionsMenu.value = false;
 };
 
+const getAlarmDisplayContent = (item: ScadaRealtimeWarnItem): string => {
+  let text = (item.content || item.full_text || '').trim();
+  if (!text) return '';
+
+  // 去掉与前面“级别”“动作时间”列重复的前导内容 (如: "告警信息 2026-11-13 16:37:50.000 ...")
+  const escapedLevel = item.level_name
+    ? item.level_name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    : '';
+  const levelPattern = escapedLevel
+    ? `(?:${escapedLevel}|告警信息|提示信息|事故信息|操作记录)`
+    : '(?:告警信息|提示信息|事故信息|操作记录)';
+
+  const levelAndTimePrefix = new RegExp(
+    `^${levelPattern}\\s+(?:\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}(?:[.:]+\\d+)?\\s+)?`
+  );
+  const afterLevelTime = text.replace(levelAndTimePrefix, '').trim();
+  if (afterLevelTime) {
+    text = afterLevelTime;
+  }
+
+  // 若首部仍紧邻两个时间戳 (首个与动作时间列重复)，仅保留后续真实内容 (如: "2026-11-13 16:37:50::046 yx17 合")
+  const duplicateTimePrefix = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:[.:]+\d+)?\s+(?=\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/;
+  const afterDupTime = text.replace(duplicateTimePrefix, '').trim();
+  if (afterDupTime) {
+    text = afterDupTime;
+  }
+
+  return text;
+};
+
 // 复制告警文本
 const copyAlarmContent = (item: ScadaRealtimeWarnItem) => {
   closeContextMenu();
-  if (navigator.clipboard && item.content) {
-    navigator.clipboard.writeText(item.content);
+  const text = getAlarmDisplayContent(item);
+  if (navigator.clipboard && text) {
+    navigator.clipboard.writeText(text);
   }
 };
 
@@ -820,7 +864,7 @@ const handleSave = () => {
     a.key_name,
     a.status_desc || a.val_desc,
     a.time,
-    `"${(a.content || '').replace(/"/g, '""')}"`
+    `"${getAlarmDisplayContent(a).replace(/"/g, '""')}"`
   ]);
 
   const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
@@ -998,24 +1042,24 @@ watch(() => props.visible, (val) => {
                 <input type="checkbox" v-model="colorAlarmText" class="w-4.5 h-4.5 cursor-pointer text-sky-600 rounded-none" />
               </div>
 
-              <!-- 单屏最大缓存容量 (针对凝思工控机防整机重启与内存调优) -->
+              <!-- 单屏最大缓存容量 -->
               <div class="px-3 py-2 border-b border-slate-200">
                 <div class="text-slate-900 mb-1.5 flex items-center justify-between">
                   <span>实时告警缓存上限:</span>
-                  <span class="text-xs text-emerald-800 font-bold">{{ maxCapacity }}条</span>
+                  <span class="text-xs text-emerald-800 font-bold">{{ maxCapacity }}</span>
                 </div>
-                <div class="grid grid-cols-2 gap-2 text-xs font-medium text-slate-800">
+                <div class="grid grid-cols-4 gap-2 text-xs font-medium text-slate-800">
                   <label class="flex items-center gap-1 cursor-pointer">
-                    <input type="radio" :value="1000" v-model="maxCapacity" name="cap" /> 1000条 (凝思推荐)
+                    <input type="radio" :value="1000" v-model="maxCapacity" name="cap" /> 1000
                   </label>
                   <label class="flex items-center gap-1 cursor-pointer">
-                    <input type="radio" :value="500" v-model="maxCapacity" name="cap" /> 500条 (极低内存)
+                    <input type="radio" :value="500" v-model="maxCapacity" name="cap" /> 500
                   </label>
                   <label class="flex items-center gap-1 cursor-pointer">
-                    <input type="radio" :value="2000" v-model="maxCapacity" name="cap" /> 2000条 (标准)
+                    <input type="radio" :value="2000" v-model="maxCapacity" name="cap" /> 2000
                   </label>
                   <label class="flex items-center gap-1 cursor-pointer">
-                    <input type="radio" :value="5000" v-model="maxCapacity" name="cap" /> 5000条 (高配机)
+                    <input type="radio" :value="5000" v-model="maxCapacity" name="cap" /> 5000
                   </label>
                 </div>
               </div>
@@ -1400,7 +1444,9 @@ watch(() => props.visible, (val) => {
                     ? 'bg-sky-200 text-slate-950 font-bold'
                     : item.confirm === 0
                       ? (isBlinkPhase ? 'bg-rose-100/90 text-slate-950 font-bold' : 'bg-amber-50 text-slate-900 font-bold')
-                      : 'bg-white hover:bg-slate-100 text-slate-800 font-bold'
+                      : (item.type_name === '遥控' || item.type_name === '遥调' || item.type === 8 || item.type === 9)
+                        ? 'bg-sky-50/85 hover:bg-sky-100/90 text-slate-900 font-bold'
+                        : 'bg-white hover:bg-slate-100 text-slate-800 font-bold'
                 ]"
               >
                 <!-- 状态 -->
@@ -1493,7 +1539,8 @@ watch(() => props.visible, (val) => {
                 <div
                   v-if="columnVisibility.type"
                   :style="{ width: `${colWidths.type}px`, minWidth: `${colWidths.type}px`, maxWidth: `${colWidths.type}px`, height: '36px', flexShrink: 0 }"
-                  class="px-3 border-b border-r border-slate-300 text-center whitespace-nowrap text-[15px] font-bold text-slate-800 overflow-hidden box-border leading-[36px]"
+                  class="px-3 border-b border-r border-slate-300 text-center whitespace-nowrap text-[15px] font-bold overflow-hidden box-border leading-[36px]"
+                  :class="(item.type_name === '遥控' || item.type_name === '遥调' || item.type === 8 || item.type === 9) ? 'text-sky-700' : 'text-slate-800'"
                 >
                   {{ item.type_name }}
                 </div>
@@ -1517,7 +1564,7 @@ watch(() => props.visible, (val) => {
                   class="px-4 text-[15px] font-bold whitespace-nowrap overflow-hidden border-b border-r border-slate-300 box-border leading-[36px]"
                   :class="!colorAlarmText ? 'text-slate-900' : ''"
                 >
-                  {{ item.full_text || item.content }}
+                  {{ getAlarmDisplayContent(item) }}
                 </div>
               </div>
             </div>
@@ -1756,6 +1803,13 @@ watch(() => props.visible, (val) => {
             <path d="M 7.2 13.7 L 8.8 13.7 L 8.4 14.6 L 7.6 14.6 Z" fill="#334155" />
           </svg>
           <span>{{ tab.name }}</span>
+          <span
+            v-if="tab.name === '遥控' && tabCounts['遥控'] > 0"
+            class="text-[11px] font-mono px-1 leading-tight rounded-xs border"
+            :class="activeTab === tab.name ? 'bg-white/20 text-white border-white/40' : 'bg-sky-100 text-sky-800 border-sky-300'"
+          >
+            {{ tabCounts['遥控'] }}
+          </span>
         </button>
       </div>
     </div>

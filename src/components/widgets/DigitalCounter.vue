@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { ScreenComponent, DatasetItem } from '../../types';
-import { getComponentLiveNumericValue, formatTruncatedNumber, getComponentPointQuality } from '../../utils/scadaResolver';
+import { getComponentLiveNumericValue, formatTruncatedNumber, getComponentPointQuality, isBadCommQuality } from '../../utils/scadaResolver';
 
 interface Props {
   component: ScreenComponent;
@@ -29,7 +29,7 @@ const staticStyle = computed(() => {
     : (customProps?.trimZeros !== undefined ? Boolean(customProps.trimZeros) : true);
 
   // Text color
-  const textColor = style?.textColor || customProps?.textColor || '#00f2ff';
+  const textColor = style?.textColor || style?.color || customProps?.textColor || customProps?.color || '#00f2ff';
 
   // Background color
   const rawFill = style?.fill !== undefined ? style.fill : (customProps?.bgColor !== undefined ? customProps.bgColor : 'transparent');
@@ -71,13 +71,13 @@ const formattedValue = computed(() => {
   return formatTruncatedNumber(cleanNum, staticStyle.value.decimals, staticStyle.value.trimZeros);
 });
 
-// 3. 测点质量状态检查 (quality status=1 表示差/无效，按要求字体一律显示灰色 #94a3b8)
+// 3. 测点通讯质量状态检查 (1:无效/2:坏数据/3:封锁/4:工况退出 表示通讯质量差，字体显示灰色 #94a3b8；其余保持正常配置色)
 const pointQuality = computed(() => {
-  return getComponentPointQuality(props.component);
+  return getComponentPointQuality(props.component, props.previewMode);
 });
 
 const effectiveTextColor = computed(() => {
-  if (props.previewMode && pointQuality.value === 1) {
+  if (props.previewMode && isBadCommQuality(pointQuality.value)) {
     return '#94a3b8';
   }
   return staticStyle.value.textColor;

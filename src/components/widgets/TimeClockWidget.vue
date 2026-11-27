@@ -177,31 +177,4 @@ const bgColor = computed(() => props.component.style?.fill || 'transparent');
       </text>
     </svg>
   </div>
-
-  <!-- 4. Pure SCADA Safe Operation / Runtime Timer (metric-countdown) -->
-  <div 
-    v-else
-    class="w-full h-full flex items-center justify-center select-none overflow-hidden"
-    :style="{ backgroundColor: bgColor }"
-  >
-    <svg 
-      viewBox="0 0 220 50" 
-      class="w-full h-full"
-      preserveAspectRatio="xMidYMid meet"
-    >
-      <text 
-        x="110" 
-        y="36" 
-        text-anchor="middle" 
-        font-family="monospace" 
-        font-weight="900" 
-        font-size="32" 
-        letter-spacing="2"
-        :fill="textColor"
-        :style="{ filter: `drop-shadow(0 0 6px ${textColor}80)` }"
-      >
-        365D {{ timeString }}
-      </text>
-    </svg>
-  </div>
 </template>

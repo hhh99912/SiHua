@@ -3,14 +3,14 @@ import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { 
   ShieldCheck, 
   LogIn, 
-  Lock,
   User,
+  Lock,
+  Eye,
+  EyeOff,
   AlertCircle,
   Activity,
   ChevronDown,
   Cpu,
-  Eye,
-  EyeOff,
   Server,
   Zap,
   Clock,
@@ -26,9 +26,9 @@ const emit = defineEmits<{
 // User List from PRESET_USERS
 const userList = computed(() => PRESET_USERS);
 
-// Form state - Default to first user (系统管理员) and standard password (123456)
-const selectedUsername = ref(PRESET_USERS[0]?.username || 'admin');
-const password = ref('123456');
+// Form state - Default to first user
+const selectedUsername = ref(PRESET_USERS[0]?.username || '111');
+const password = ref('');
 const showPassword = ref(false);
 const errorMessage = ref('');
 const isSubmitting = ref(false);
@@ -64,10 +64,6 @@ const handleLogin = () => {
   errorMessage.value = '';
   if (!selectedUsername.value) {
     errorMessage.value = '请选择登录用户';
-    return;
-  }
-  if (!password.value.trim()) {
-    errorMessage.value = '请输入登录密码';
     return;
   }
 
@@ -199,11 +195,11 @@ onBeforeUnmount(() => {
             <span>系统身份登录</span>
           </h2>
           <p class="text-xs text-slate-400 mt-1">
-            请选择操作用户并输入密码
+            请选择操作用户
           </p>
         </div>
 
-        <!-- Form with User Dropdown and Password -->
+        <!-- Form with User Dropdown -->
         <form @submit.prevent="handleLogin" class="space-y-4">
           <!-- User Dropdown Menu -->
           <div>
@@ -222,7 +218,7 @@ onBeforeUnmount(() => {
                   :value="u.username"
                   class="bg-slate-900 text-white py-2"
                 >
-                  {{ u.name }} ({{ u.roleName }})
+                  {{ u.name }}
                 </option>
               </select>
               <ChevronDown class="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -235,17 +231,18 @@ onBeforeUnmount(() => {
               登录密码
             </label>
             <div class="relative">
-              <Lock class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Lock class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 v-model="password"
                 :type="showPassword ? 'text' : 'password'"
                 placeholder="请输入密码"
-                class="w-full bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-xl pl-9 pr-10 py-2.5 text-xs text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-hidden transition-colors font-mono"
+                autocomplete="off"
+                class="w-full bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-xl pl-9 pr-10 py-2.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-hidden transition-colors"
               />
               <button
                 type="button"
                 @click="showPassword = !showPassword"
-                class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer p-1"
+                class="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-1 cursor-pointer"
                 tabindex="-1"
               >
                 <EyeOff v-if="showPassword" class="w-4 h-4" />

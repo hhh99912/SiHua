@@ -18,11 +18,26 @@ const rectStyle = computed(() => {
   const lineStyle = style?.lineStyle || 'solid';
   const borderRadius = style?.borderRadius ?? 0;
 
-  const bg = fill && fill !== 'transparent' ? fill : 'transparent';
+  const bg = (() => {
+    if (!fill || fill === 'transparent') return 'transparent';
+    const op = Math.max(0, Math.min(1, Number(fillOpacity)));
+    if (op <= 0) return 'transparent';
+    if (op >= 1) return fill;
+    if (fill.startsWith('#')) {
+      let hex = fill.slice(1);
+      if (hex.length === 3) hex = hex.split('').map(c => c + c).join('');
+      if (hex.length === 6) {
+        const r = parseInt(hex.substring(0, 2), 16);
+        const g = parseInt(hex.substring(2, 4), 16);
+        const b = parseInt(hex.substring(4, 6), 16);
+        return `rgba(${r}, ${g}, ${b}, ${op.toFixed(2)})`;
+      }
+    }
+    return fill;
+  })();
 
   return {
     backgroundColor: bg,
-    opacity: fill && fill !== 'transparent' ? fillOpacity : 1,
     borderColor: stroke && stroke !== 'transparent' ? stroke : 'transparent',
     borderWidth: `${strokeWidth}px`,
     borderStyle: strokeWidth > 0 && stroke && stroke !== 'transparent' ? lineStyle : 'none',

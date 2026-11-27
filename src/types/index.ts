@@ -64,12 +64,8 @@ export type ComponentType =
   | 'composite-symbol'      // 复合组合图元
   
   // 4. Charts
-  | 'chart-line'
-  | 'chart-bar'
-  | 'chart-realtime-curve'  // SCADA 多测点工业实时曲线 (同预览弹框风格)
+  | 'chart-realtime-curve'  // SCADA 多测点工业今日曲线 (0点至24点，每分钟自动刷新)
   | 'chart-realtime-bar'    // SCADA 多测点工业实时柱状图 (当前实时变化值)
-  | 'chart-pie'
-  | 'chart-gauge'
   | 'chart-radar'
   | 'chart-scatter'
 
@@ -83,13 +79,13 @@ export type ComponentType =
 
   // 6. Metrics & Time Widgets
   | 'metric-float'
-  | 'metric-flipper'
+  | 'metric-data-table'
+  | 'metric-yx-board'
   | 'metric-title'
   | 'metric-progress'
   | 'metric-clock'
   | 'metric-time-banner'
   | 'metric-clock-analog'
-  | 'metric-countdown'
 
   // 7. Custom
   | 'custom-svg'

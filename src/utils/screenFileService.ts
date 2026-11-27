@@ -75,9 +75,10 @@ export async function loadScreensFromDisk(): Promise<{
   } else {
     // 2. Web 浏览器/服务器环境：请求后端磁盘存储接口 /api/screens
     try {
-      const response = await fetch('/api/screens', {
+      const response = await fetch(`/api/screens?_t=${Date.now()}`, {
         method: 'GET',
-        headers: { 'Accept': 'application/json' }
+        cache: 'no-store',
+        headers: { 'Accept': 'application/json', 'Cache-Control': 'no-cache' }
       });
 
       if (response.ok) {
@@ -144,7 +145,10 @@ export async function getIndexScreen(): Promise<{ indexScreenName: string; index
   }
 
   try {
-    const res = await fetch('/api/screens/index-screen');
+    const res = await fetch(`/api/screens/index-screen?_t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache' }
+    });
     if (res.ok) {
       const data = await res.json();
       if (data && data.success) {
@@ -227,6 +231,7 @@ export async function saveScreenToDisk(
           oldName: oldName ? String(oldName) : undefined
         });
         if (res && res.success) {
+          upsertScreenInLocalCache(cleanScreen);
           return res;
         }
         return {
@@ -254,6 +259,9 @@ export async function saveScreenToDisk(
 
     if (response.ok) {
       const data = await response.json();
+      if (data && data.success) {
+        upsertScreenInLocalCache(cleanScreen);
+      }
       return data;
     }
     const errText = await response.text().catch(() => '');
@@ -319,7 +327,10 @@ export async function getDiskStorageConfig(): Promise<DiskStorageConfig> {
 
   // 2. Web 服务端
   try {
-    const res = await fetch('/api/screens/config');
+    const res = await fetch(`/api/screens/config?_t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache' }
+    });
     if (res.ok) {
       const data = await res.json();
       if (data && data.success) {
@@ -365,6 +376,26 @@ export async function resetPresetScreensOnDisk(): Promise<{ success: boolean; sc
     }
   } catch {}
   return { success: false, screens: [] };
+}
+
+export function saveScreensToLocalCache(screens: ScreenItem[]) {
+  saveToLocalCache(screens);
+}
+
+function upsertScreenInLocalCache(screen: ScreenItem) {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    const idx = parsed.findIndex((s: ScreenItem) => s.id === screen.id || s.name === screen.name);
+    if (idx >= 0) {
+      parsed[idx] = screen;
+    } else {
+      parsed.push(screen);
+    }
+    saveToLocalCache(parsed);
+  } catch {}
 }
 
 function saveToLocalCache(screens: ScreenItem[]) {

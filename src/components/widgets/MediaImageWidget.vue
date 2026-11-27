@@ -49,10 +49,6 @@ const borderRadius = computed(() => {
   return (props.component.style?.borderRadius ?? props.component.customProps?.borderRadius ?? 0) + 'px';
 });
 
-const opacity = computed(() => {
-  return props.component.style?.opacity ?? props.component.customProps?.opacity ?? 1;
-});
-
 const stroke = computed(() => {
   return props.component.style?.stroke || props.component.customProps?.stroke || 'transparent';
 });
@@ -79,7 +75,6 @@ const handleImageError = () => {
     class="w-full h-full relative overflow-hidden select-none flex items-center justify-center transition-all"
     :style="{
       borderRadius,
-      opacity,
       border: strokeWidth > 0 && stroke !== 'transparent' ? `${strokeWidth}px solid ${stroke}` : 'none',
       backgroundColor: fill
     }"

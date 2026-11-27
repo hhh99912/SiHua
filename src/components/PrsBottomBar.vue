@@ -22,7 +22,7 @@ import {
   VolumeX,
   Bell
 } from 'lucide-vue-next';
-import { currentUser } from '../utils/auth';
+import { currentUser, isLoggedIn } from '../utils/auth';
 
 export interface BottomWindowItem {
   id: string;
@@ -279,10 +279,10 @@ const verticalMenuItems = [
         <button
           @click.stop="handleToggleUserMenu"
           class="flex items-center gap-1.5 text-slate-900 hover:text-sky-700 transition-colors cursor-pointer text-[14.5px] font-bold"
-          :title="`当前操作员: ${currentUser.name} (${currentUser.role})`"
+          :title="isLoggedIn ? `当前用户: ${currentUser.name}` : '当前未登录'"
         >
           <User class="w-4.5 h-4.5 text-slate-700 shrink-0 stroke-[2.2]" />
-          <span>{{ currentUser.name }}</span>
+          <span>{{ isLoggedIn ? currentUser.name : '未登录' }}</span>
         </button>
 
         <!-- 登录账号菜单浮层 (保证最上层显示，直角设计防止在X11系统上产生黑角) -->
@@ -291,8 +291,7 @@ const verticalMenuItems = [
           class="absolute right-0 bottom-full mb-2 w-48 bg-[#f2eee3] border-2 border-[#b8ad96] rounded-none shadow-2xl py-1 z-[99999] text-[14px] text-slate-800 divide-y divide-[#ded5bf] tracking-wide"
         >
           <div class="px-3.5 py-2 bg-[#e5decb]">
-            <div class="font-bold text-slate-900">{{ currentUser.name }}</div>
-            <div class="text-[12px] text-slate-500 font-mono">{{ currentUser.role }}</div>
+            <div class="font-bold text-slate-900">{{ isLoggedIn ? currentUser.name : '未登录' }}</div>
           </div>
           <div class="py-1">
             <button
@@ -300,9 +299,10 @@ const verticalMenuItems = [
               class="w-full px-3.5 py-2 text-left hover:bg-[#e4dcce] flex items-center gap-2.5 cursor-pointer text-slate-800 font-medium"
             >
               <User class="w-4.5 h-4.5 text-sky-600" />
-              <span>切换用户</span>
+              <span>{{ isLoggedIn ? '切换用户' : '用户登录' }}</span>
             </button>
             <button
+              v-if="isLoggedIn"
               @click="emit('logout'); showUserMenu = false;"
               class="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-600 flex items-center gap-2.5 cursor-pointer font-medium"
             >

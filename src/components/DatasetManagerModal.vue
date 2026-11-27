@@ -14,13 +14,10 @@ import {
   Server,
   Building2,
   Layers,
-  ChevronRight,
-  Info,
-  FileText,
-  Code,
-  ShieldCheck,
   Maximize2,
-  Minimize2
+  Minimize2,
+  Download,
+  Upload
 } from 'lucide-vue-next';
 import {
   DatasetItem,
@@ -40,8 +37,14 @@ import {
   getScadaApiBaseUrl,
   setScadaApiBaseUrl,
   fetchScadaConfig,
-  convertFacilitiesToDatasets
+  convertFacilitiesToDatasets,
+  applyDevicePointNameUpdates,
+  alterScadaPointNames
 } from '../utils/scadaClient';
+import {
+  exportDevicePointsToExcel,
+  parseDevicePointsFromExcel
+} from '../utils/scadaPointExcel';
 
 interface Props {
   visible: boolean;
@@ -78,11 +81,8 @@ const selectedFacId = ref<number | string>(scadaFacilities.value[0]?.fac_id || 4
 const selectedBayId = ref<number | string>(scadaFacilities.value[0]?.bays?.[0]?.bay_id || 430000001);
 const selectedDevId = ref<number | string>(scadaFacilities.value[0]?.bays?.[0]?.devices?.[0]?.dev_id || 7000001);
 
-const activeTab = ref<'yc' | 'yx' | 'dd' | 'yk' | 'yt' | 'json'>('yc');
+const activeTab = ref<'yc' | 'yx' | 'dd' | 'yk' | 'yt'>('yc');
 const toastMessage = ref<{ text: string; type: 'success' | 'info' | 'error' } | null>(null);
-
-// Search and filtering
-const searchQuery = ref<string>('');
 
 // 弹框拖拽与尺寸管理 (与数据关联弹框风格统一)
 const modalRef = ref<HTMLElement | null>(null);
@@ -238,95 +238,147 @@ const currentDevice = computed<ScadaDeviceNode | undefined>(() => {
   return devs.find(d => d.dev_id === selectedDevId.value || d.id === selectedDevId.value) || devs[0];
 });
 
-// Filtered YC List
+// YC List (按 ID 升序)
 const filteredYcList = computed<ScadaYcItem[]>(() => {
   const dev = currentDevice.value;
   if (!dev) return [];
-  const list = dev.yc_list || dev.yc_points || [];
-  const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter(p =>
-    String(p.id).includes(q) ||
-    (p.name && p.name.toLowerCase().includes(q)) ||
-    (p.alias && p.alias.toLowerCase().includes(q))
-  );
+  return [...(dev.yc_list || dev.yc_points || [])].sort((a, b) => Number(a.id) - Number(b.id));
 });
 
-// Filtered YX List
+// YX List (按 ID 升序)
 const filteredYxList = computed<ScadaYxItem[]>(() => {
   const dev = currentDevice.value;
   if (!dev) return [];
-  const list = dev.yx_list || dev.yx_points || [];
-  const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter(p =>
-    String(p.id).includes(q) ||
-    (p.name && p.name.toLowerCase().includes(q)) ||
-    (p.alias && p.alias.toLowerCase().includes(q))
-  );
+  return [...(dev.yx_list || dev.yx_points || [])].sort((a, b) => Number(a.id) - Number(b.id));
 });
 
-// Filtered DD List
+// DD List (按 ID 升序)
 const filteredDdList = computed<ScadaDdItem[]>(() => {
   const dev = currentDevice.value;
   if (!dev) return [];
-  const list = dev.dd_list || dev.dd_points || [];
-  const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter(p =>
-    String(p.id).includes(q) ||
-    (p.name && p.name.toLowerCase().includes(q)) ||
-    (p.alias && p.alias.toLowerCase().includes(q))
-  );
+  return [...(dev.dd_list || dev.dd_points || [])].sort((a, b) => Number(a.id) - Number(b.id));
 });
 
-// Filtered YK List
+// YK List (按 ID 升序)
 const filteredYkList = computed<ScadaYkItem[]>(() => {
   const dev = currentDevice.value;
   if (!dev) return [];
-  const list = dev.yk_list || dev.yk_points || [];
-  const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter(p =>
-    String(p.id).includes(q) ||
-    (p.name && p.name.toLowerCase().includes(q)) ||
-    (p.alias && p.alias.toLowerCase().includes(q))
-  );
+  return [...(dev.yk_list || dev.yk_points || [])].sort((a, b) => Number(a.id) - Number(b.id));
 });
 
-// Filtered YT List
+// YT List (按 ID 升序)
 const filteredYtList = computed<ScadaYtItem[]>(() => {
   const dev = currentDevice.value;
   if (!dev) return [];
-  const list = dev.yt_list || dev.yt_points || [];
-  const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter(p =>
-    String(p.id).includes(q) ||
-    (p.name && p.name.toLowerCase().includes(q)) ||
-    (p.alias && p.alias.toLowerCase().includes(q))
-  );
+  return [...(dev.yt_list || dev.yt_points || [])].sort((a, b) => Number(a.id) - Number(b.id));
 });
 
-// JSON View computed
-const scadaConfigJsonString = computed(() => {
-  if (activeTab.value !== 'json') return '';
-  return JSON.stringify(
-    {
-      code: 200,
-      msg: 'success',
-      data: scadaFacilities.value
-    },
-    null,
-    2
-  );
-});
-
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
 const showToast = (text: string, type: 'success' | 'info' | 'error' = 'success') => {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+  }
   toastMessage.value = { text, type };
-  setTimeout(() => {
+  toastTimer = setTimeout(() => {
     toastMessage.value = null;
-  }, 3500);
+    toastTimer = null;
+  }, 4000);
+};
+
+// Excel 导出/导入修改测点名称
+const excelFileInputRef = ref<HTMLInputElement | null>(null);
+const isAlteringPointNames = ref(false);
+
+const handleExportDeviceExcel = () => {
+  const dev = currentDevice.value;
+  if (!dev) {
+    showToast('请先选择需要导出的设备', 'error');
+    return;
+  }
+  try {
+    const { filename, totalPoints } = exportDevicePointsToExcel({
+      facName: currentFacility.value?.fac_name,
+      bayName: currentBay.value?.bay_name,
+      device: dev
+    });
+    showToast(`已导出设备 "${dev.dev_name}" 共 ${totalPoints} 个测点至 ${filename}`, 'success');
+  } catch (err: any) {
+    showToast(`导出 Excel 失败: ${err?.message || '未知错误'}`, 'error');
+  }
+};
+
+const triggerImportDeviceExcel = () => {
+  if (!currentDevice.value) {
+    showToast('请先选择需要导入修改测点名称的设备', 'error');
+    return;
+  }
+  if (isAlteringPointNames.value) return;
+  if (excelFileInputRef.value) {
+    excelFileInputRef.value.value = '';
+    excelFileInputRef.value.click();
+  }
+};
+
+const handleImportDeviceExcel = async (event: Event) => {
+  const input = event.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (!file) return;
+
+  const dev = currentDevice.value;
+  if (!dev) {
+    showToast('未选中目标设备，无法导入测点名称', 'error');
+    return;
+  }
+
+  isAlteringPointNames.value = true;
+  try {
+    const parsed = await parseDevicePointsFromExcel(file, dev);
+
+    if (parsed.parsedCount === 0) {
+      showToast('Excel 中未识别到有效的测点 ID 与名称列，请先导出标准 Excel 模板后修改', 'error');
+      return;
+    }
+
+    if (parsed.matchedCount === 0) {
+      showToast(`Excel 中 ${parsed.parsedCount} 条记录均未匹配到当前设备 "${dev.dev_name}" 的同 ID 测点，未执行覆盖`, 'error');
+      return;
+    }
+
+    if (parsed.changedCount === 0) {
+      const skipText = parsed.unmatchedCount > 0 ? `（跳过 ${parsed.unmatchedCount} 条不匹配 ID）` : '';
+      showToast(`当前设备已匹配 ${parsed.matchedCount} 个测点，名称均未发生变化${skipText}`, 'info');
+      return;
+    }
+
+    // 1. 先按同 ID 覆盖前端配置树并同步全局数据集与本地缓存
+    await applyDevicePointNameUpdates(dev.dev_id, parsed.updates);
+    syncToParentDatasets();
+
+    // 2. 向后端下发修改测点名称请求: POST /api/scada/alterPointName (仅附带五遥信息)
+    const fullUrl = buildUrlFromIp(apiIpInput.value);
+    const apiRes = await alterScadaPointNames(
+      {
+        yc: parsed.updates.yc,
+        yx: parsed.updates.yx,
+        dd: parsed.updates.dd,
+        yk: parsed.updates.yk,
+        yt: parsed.updates.yt
+      },
+      fullUrl
+    );
+
+    const skipSuffix = parsed.unmatchedCount > 0 ? `，已跳过 ${parsed.unmatchedCount} 条非同 ID 记录` : '';
+    if (apiRes.success) {
+      showToast(`成功覆盖更新 ${parsed.changedCount} 个测点名称并同步至后端${skipSuffix}`, 'success');
+    } else {
+      showToast(`前端已覆盖 ${parsed.changedCount} 个测点名称，但后端同步失败: ${apiRes.error || '请求异常'}${skipSuffix}`, 'error');
+    }
+  } catch (err: any) {
+    showToast(`解析或导入 Excel 失败: ${err?.message || '文件格式异常'}`, 'error');
+  } finally {
+    isAlteringPointNames.value = false;
+    if (input) input.value = '';
+  }
 };
 
 // Handle Save API Base IP
@@ -442,12 +494,13 @@ watch(() => props.visible, (isOpen) => {
             />
             <button
               id="btn-fetch-scada-config"
+              type="button"
               :disabled="isConfigLoading"
-              class="px-3 py-1 bg-sky-700 hover:bg-sky-800 border border-sky-950 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              class="px-3 py-1 bg-[#dfd6bf] hover:bg-[#d4caaf] border border-[#8c826d] text-black text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
               @click="handleFetchConfig"
             >
-              <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': isConfigLoading }" />
-              <span>获取配置 (GET /config)</span>
+              <RefreshCw class="w-3.5 h-3.5 text-sky-800" :class="{ 'animate-spin': isConfigLoading }" />
+              <span>获取配置</span>
             </button>
           </div>
 
@@ -568,8 +621,46 @@ watch(() => props.visible, (isOpen) => {
 
           <!-- 4. 测点数据主展示区 (Point Tabs & Tables) -->
           <div class="flex-1 flex flex-col overflow-hidden bg-white text-black">
-            <!-- Tabs & Filter Bar -->
-            <div class="h-10 px-3 bg-[#e5decb] border-b border-[#cfc5b0] flex items-center justify-between gap-3 shrink-0">
+            <!-- Device Excel Point Name Import/Export Bar -->
+            <div class="h-10 px-3 bg-[#f2eee3] border-b border-[#cfc5b0] flex items-center justify-between gap-2 shrink-0">
+              <div class="text-xs font-bold text-black truncate">
+                {{ currentDevice?.dev_name || '未选择设备' }}
+              </div>
+
+              <div class="flex items-center gap-2 shrink-0">
+                <input
+                  ref="excelFileInputRef"
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  class="hidden"
+                  @change="handleImportDeviceExcel"
+                />
+                <button
+                  id="btn-import-device-excel"
+                  type="button"
+                  :disabled="!currentDevice || isAlteringPointNames"
+                  class="px-2.5 py-1 bg-sky-700 hover:bg-sky-800 border border-sky-950 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                  @click="triggerImportDeviceExcel"
+                >
+                  <RefreshCw v-if="isAlteringPointNames" class="w-3.5 h-3.5 animate-spin" />
+                  <Upload v-else class="w-3.5 h-3.5" />
+                  <span>{{ isAlteringPointNames ? '同步中...' : '导入' }}</span>
+                </button>
+                <button
+                  id="btn-export-device-excel"
+                  type="button"
+                  :disabled="!currentDevice"
+                  class="px-2.5 py-1 bg-[#dfd6bf] hover:bg-[#d4caaf] border border-[#8c826d] text-black text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                  @click="handleExportDeviceExcel"
+                >
+                  <Download class="w-3.5 h-3.5 text-sky-800" />
+                  <span>导出</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Tabs Bar -->
+            <div class="h-10 px-3 bg-[#e5decb] border-b border-[#cfc5b0] flex items-center justify-start gap-3 shrink-0">
               <div class="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -635,27 +726,6 @@ watch(() => props.visible, (isOpen) => {
                     {{ (currentDevice?.yt_list || currentDevice?.yt_points || []).length }}
                   </span>
                 </button>
-
-                <button
-                  type="button"
-                  class="px-2.5 py-0.5 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border"
-                  :class="activeTab === 'json' ? 'bg-white text-black border-[#8c826d]' : 'bg-[#dfd6bf] text-black border-[#cfc5b0] hover:bg-[#d4caaf]'"
-                  @click="activeTab = 'json'"
-                >
-                  <Code class="w-3.5 h-3.5 text-slate-700" />
-                  <span>JSON 树</span>
-                </button>
-              </div>
-
-              <!-- Search Input -->
-              <div v-if="activeTab !== 'json'" class="relative w-44">
-                <input
-                  v-model="searchQuery"
-                  type="text"
-                  placeholder="搜索测点..."
-                  class="w-full pl-7 pr-2.5 py-0.5 bg-white border border-[#b8ad96] text-xs text-black placeholder-slate-400 focus:outline-none focus:border-sky-700 font-medium"
-                />
-                <FileText class="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
               </div>
             </div>
 
@@ -870,17 +940,6 @@ watch(() => props.visible, (isOpen) => {
               </table>
             </div>
 
-            <!-- Tab Content 6: JSON Config Viewer -->
-            <div v-if="activeTab === 'json'" class="flex-1 p-3 overflow-hidden flex flex-col bg-white">
-              <div class="mb-2 flex items-center justify-between text-xs text-black font-bold">
-                <span>SCADA 配置结构体 (符合 GET /api/scada/config 格式):</span>
-              </div>
-              <textarea
-                readonly
-                class="flex-1 w-full p-2.5 bg-[#f8f5ee] border border-[#b8ad96] text-xs font-mono text-black resize-none focus:outline-none"
-                :value="scadaConfigJsonString"
-              ></textarea>
-            </div>
           </div>
         </div>
 
@@ -911,7 +970,7 @@ watch(() => props.visible, (isOpen) => {
         <!-- Toast Notification -->
         <div
           v-if="toastMessage"
-          class="fixed bottom-6 right-6 px-4 py-2 border border-[#8c826d] bg-[#f2eee3] text-black text-xs font-bold shadow-2xl flex items-center gap-2 z-50 transition-all"
+          class="fixed top-6 right-6 px-4 py-2 border border-[#8c826d] bg-[#f2eee3] text-black text-xs font-bold shadow-2xl flex items-center gap-2 z-50 transition-all"
         >
           <Check v-if="toastMessage.type === 'success'" class="w-4 h-4 text-[#67c23a]" />
           <AlertCircle v-else class="w-4 h-4 text-[#f56c6c]" />

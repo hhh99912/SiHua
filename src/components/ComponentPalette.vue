@@ -62,7 +62,8 @@ import {
   Folder,
   SlidersHorizontal,
   GripVertical,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Table2
 } from 'lucide-vue-next';
 import { ScreenComponent, ComponentCategory, ComponentType, CustomSymbolDef } from '../types';
 import { COMPONENT_DEFINITIONS, ComponentDefinition } from '../data/componentLibrary';
@@ -209,6 +210,7 @@ const treeCategories: TreeCategoryDef[] = [
 
 const iconMap: Record<string, any> = {
   Image: ImageIcon,
+  Table2,
   LineChart,
   BarChart3,
   PieChart,

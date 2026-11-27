@@ -102,9 +102,9 @@ const boundVerificationYxId = ref<number | null>(null);
 
 // ---------------- 3. 双人身份核验 ----------------
 const virtualUsers = [
-  { id: '111', name: '用户 111 (操作员)' },
-  { id: '222', name: '用户 222 (主值班员)' },
-  { id: 'zzz', name: '用户 zzz (监护主管)' }
+  { id: '111', name: '111' },
+  { id: '222', name: '222' },
+  { id: 'zzz', name: 'zzz' }
 ];
 const operatorUser = ref<string>('111');
 const operatorPassword = ref<string>('');
@@ -122,7 +122,10 @@ const execState = ref<number>(0);
 const isWaitingResponse = ref<boolean>(false);
 const executionStatusMsg = ref<string>('');
 const remainingTime = ref<number>(30);
+const prevWaitSeconds = ref<number>(0);
 let timerHandle: any = null;
+let prevWaitAborted = false;
+let prevSentAtMs = 0;
 
 // ---------------- Computeds ----------------
 const currentFacility = computed<ScadaFacilityNode | undefined>(() => {
@@ -155,6 +158,16 @@ const activeYkPoint = computed<ScadaYkItem | undefined>(() => {
   return availableYkPoints.value.find(p => p.id === selectedYkId.value) || availableYkPoints.value[0];
 });
 
+// 是否为有监护遥控 (默认有监护；无监护遥控/直接遥控等无需监护人)
+const isSupervisedYk = computed<boolean>(() => {
+  const pt = activeYkPoint.value;
+  if (!pt) return true;
+  const tName = String(pt.type_name || '');
+  if (tName.includes('无监护') || tName === '直接遥控') return false;
+  if (pt.type !== undefined && [2, 4, 6, 8].includes(Number(pt.type))) return false;
+  return true;
+});
+
 // Bound Verification Point Info
 const boundVerificationPointDef = computed(() => {
   const _ = scadaLiveTick.value;
@@ -178,15 +191,15 @@ const currentLiveStateText = computed<string>(() => {
 
 // ---------------- Dual-Person Handlers ----------------
 const handleVerifyOperator = () => {
-  if (operatorUser.value === supervisorUser.value) {
+  if (isSupervisedYk.value && operatorUser.value === supervisorUser.value) {
     authErrorMessage.value = '操作人与监护人不能为同一用户！请重新选择。';
     isOperVerified.value = false;
     return;
   }
   authErrorMessage.value = '';
   isOperVerified.value = true;
-  if (isMonVerified.value) {
-    executionStatusMsg.value = '双人核验已通过，请点击【1. 下发遥控预置】';
+  if (!isSupervisedYk.value || isMonVerified.value) {
+    executionStatusMsg.value = '身份核验已通过，请点击【1. 下发遥控预置】';
   }
 };
 
@@ -205,44 +218,67 @@ const handleVerifySupervisor = () => {
 
 const handleOperatorChange = () => {
   isOperVerified.value = false;
+  if (execState.value === 1) execState.value = 0;
   authErrorMessage.value = '';
 };
 
 const handleSupervisorChange = () => {
   isMonVerified.value = false;
+  if (execState.value === 1) execState.value = 0;
   authErrorMessage.value = '';
 };
 
 // ---------------- 5. Handle SO SBO (遥控预置) ----------------
 const handlePrevProc = async () => {
-  if (!isOperVerified.value || !isMonVerified.value) {
-    authErrorMessage.value = '请先完成操作人与监护人的身份核验！';
+  if (!isOperVerified.value || (isSupervisedYk.value && !isMonVerified.value)) {
+    authErrorMessage.value = isSupervisedYk.value
+      ? '请先完成操作人与监护人的身份核验！'
+      : '请先完成操作人的身份核验！';
     return;
   }
-  if (operatorUser.value === supervisorUser.value) {
+  if (isSupervisedYk.value && operatorUser.value === supervisorUser.value) {
     authErrorMessage.value = '操作人与监护人不能为同一用户！';
     return;
   }
-  
+
   const ykId = selectedYkId.value || activeYkPoint.value?.id;
   if (!ykId) {
     executionStatusMsg.value = '未检测到有效的遥控测点！';
     return;
   }
 
+  prevWaitAborted = false;
+  prevWaitSeconds.value = 0;
+  execState.value = 0;
   isWaitingResponse.value = true;
   executionStatusMsg.value = '正在下发遥控预置指令...';
 
   const targetState = selectedOperation.value === 1 ? 'close' : 'open';
+  const operName = isOperVerified.value ? operatorUser.value : '';
+  const monName = (isSupervisedYk.value && isMonVerified.value) ? supervisorUser.value : '';
 
   try {
     const res = await sendScadaYk({
       yk_id: ykId,
       action: 'prev',
-      state: targetState
+      state: targetState,
+      operator: operName,
+      monitor: monName
     });
 
+    if (prevWaitAborted) return;
+
     if (res.success) {
+      prevSentAtMs = Date.now();
+      // 预置和执行之间至少间隔 3 秒，让预置状态充分稳定并保持转圈等待
+      for (let sec = 3; sec >= 1; sec--) {
+        if (prevWaitAborted) return;
+        prevWaitSeconds.value = sec;
+        executionStatusMsg.value = `遥控预置指令已响应，正在保持预置校核 (${sec}s)...`;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      if (prevWaitAborted) return;
+      prevWaitSeconds.value = 0;
       execState.value = 1;
       executionStatusMsg.value = '遥控预置成功，请确认执行。';
     } else {
@@ -250,26 +286,37 @@ const handlePrevProc = async () => {
       executionStatusMsg.value = '遥控预置失败: ' + (res.error || res.msg || '前置机未响应');
     }
   } catch (err: any) {
-    execState.value = 4;
-    executionStatusMsg.value = '遥控通信异常: ' + err.message;
+    if (!prevWaitAborted) {
+      execState.value = 4;
+      executionStatusMsg.value = '遥控通信异常: ' + err.message;
+    }
   } finally {
+    prevWaitSeconds.value = 0;
     isWaitingResponse.value = false;
   }
 };
 
 // ---------------- 6. Handle DO Execution (遥控执行) ----------------
 const handleExecProc = async () => {
-  if (execState.value !== 1) return;
+  if (execState.value !== 1 || isWaitingResponse.value) return;
   const ykId = selectedYkId.value || activeYkPoint.value?.id;
   if (!ykId) return;
 
   const targetState = selectedOperation.value === 1 ? 'close' : 'open';
   const verifId = boundVerificationYxId.value || activeYkPoint.value?.targetVerificationPointId;
+  const operName = isOperVerified.value ? operatorUser.value : '';
+  const monName = (isSupervisedYk.value && isMonVerified.value) ? supervisorUser.value : '';
 
   isWaitingResponse.value = true;
   execState.value = 2;
   remainingTime.value = 30;
   executionStatusMsg.value = '遥控执行指令已下发，正在进行闭环返校校验...';
+
+  // 兜底保证预置与执行请求发送间隔 >= 3000ms
+  const elapsedSincePrev = prevSentAtMs > 0 ? Date.now() - prevSentAtMs : 3000;
+  if (elapsedSincePrev < 3000) {
+    await new Promise(resolve => setTimeout(resolve, 3000 - elapsedSincePrev));
+  }
 
   if (timerHandle) clearInterval(timerHandle);
   timerHandle = setInterval(() => {
@@ -285,6 +332,8 @@ const handleExecProc = async () => {
     pointId: ykId,
     action: 'direct',
     ykState: targetState,
+    operator: operName,
+    monitor: monName,
     targetVerificationPointId: verifId ? Number(verifId) : undefined,
     targetVerificationType: 'yx',
     verificationTimeoutMs: 30000,
@@ -312,6 +361,9 @@ const handleExecProc = async () => {
 
 // Reset & Initialize State
 const initFromProps = () => {
+  prevWaitAborted = true;
+  prevWaitSeconds.value = 0;
+  prevSentAtMs = 0;
   execState.value = 0;
   operatorUser.value = '111';
   supervisorUser.value = '222';
@@ -400,6 +452,7 @@ watch(
       initModalPosition();
       initFromProps();
     } else {
+      prevWaitAborted = true;
       if (timerHandle) clearInterval(timerHandle);
     }
   },
@@ -414,6 +467,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  prevWaitAborted = true;
   if (timerHandle) clearInterval(timerHandle);
 });
 </script>
@@ -493,7 +547,8 @@ onBeforeUnmount(() => {
                 <div class="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    class="py-2 px-3 font-bold text-xs transition-colors flex items-center justify-center border cursor-pointer"
+                    :disabled="isWaitingResponse"
+                    class="py-2 px-3 font-bold text-xs transition-colors flex items-center justify-center border cursor-pointer disabled:opacity-60"
                     :class="selectedOperation === 1 ? 'bg-rose-700 border-rose-800 text-white shadow-xs' : 'bg-white border-[#c4baa4] text-slate-800 hover:bg-[#e8e2d4]'"
                     @click="selectedOperation = 1; execState = 0;"
                   >
@@ -502,7 +557,8 @@ onBeforeUnmount(() => {
 
                   <button
                     type="button"
-                    class="py-2 px-3 font-bold text-xs transition-colors flex items-center justify-center border cursor-pointer"
+                    :disabled="isWaitingResponse"
+                    class="py-2 px-3 font-bold text-xs transition-colors flex items-center justify-center border cursor-pointer disabled:opacity-60"
                     :class="selectedOperation === 0 ? 'bg-emerald-700 border-emerald-800 text-white shadow-xs' : 'bg-white border-[#c4baa4] text-slate-800 hover:bg-[#e8e2d4]'"
                     @click="selectedOperation = 0; execState = 0;"
                   >
@@ -578,7 +634,7 @@ onBeforeUnmount(() => {
               </div>
 
               <!-- 2. Supervisor Selection with Password Input -->
-              <div class="p-2 bg-white border border-[#c4baa4] space-y-1.5">
+              <div class="p-2 bg-white border border-[#c4baa4] space-y-1.5" :class="{ 'opacity-65': !isSupervisedYk }">
                 <div class="flex items-center justify-between">
                   <label class="text-xs font-bold text-slate-800 flex items-center gap-1">
                     <KeyRound class="w-3.5 h-3.5 text-indigo-700" />
@@ -586,13 +642,15 @@ onBeforeUnmount(() => {
                   </label>
                   <span
                     class="text-[11px] font-bold px-1.5 py-0.2 border"
-                    :class="isMonVerified ? 'bg-emerald-50 text-emerald-700 border-emerald-500' : 'bg-amber-50 text-amber-700 border-amber-500'"
+                    :class="!isSupervisedYk
+                      ? 'bg-slate-100 text-slate-600 border-slate-300'
+                      : (isMonVerified ? 'bg-emerald-50 text-emerald-700 border-emerald-500' : 'bg-amber-50 text-amber-700 border-amber-500')"
                   >
-                    {{ isMonVerified ? '已核验' : '待核验' }}
+                    {{ !isSupervisedYk ? '免监护' : (isMonVerified ? '已核验' : '待核验') }}
                   </span>
                 </div>
 
-                <div class="flex items-center gap-1.5">
+                <div v-if="isSupervisedYk" class="flex items-center gap-1.5">
                   <select
                     v-model="supervisorUser"
                     class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono focus:outline-hidden focus:border-sky-600 cursor-pointer"
@@ -613,6 +671,7 @@ onBeforeUnmount(() => {
                 </div>
 
                 <button
+                  v-if="isSupervisedYk"
                   type="button"
                   class="w-full py-1 text-xs font-bold transition-all flex items-center justify-center gap-1 border cursor-pointer"
                   :class="isMonVerified ? 'bg-[#dfd7c5] hover:bg-[#d0c6b0] border-[#b8ad96] text-black' : 'bg-indigo-700 hover:bg-indigo-600 border-indigo-800 text-white'"
@@ -621,6 +680,9 @@ onBeforeUnmount(() => {
                   <Check class="w-3.5 h-3.5" />
                   <span>{{ isMonVerified ? '重新核验' : '核验监护人' }}</span>
                 </button>
+                <div v-else class="text-[11px] text-slate-500 py-1">
+                  当前测点为{{ activeYkPoint?.type_name || '无监护遥控' }}，无需监护人验证
+                </div>
               </div>
 
               <div v-if="authErrorMessage" class="text-rose-700 text-xs bg-rose-50 border border-rose-400 p-1.5">
@@ -664,16 +726,24 @@ onBeforeUnmount(() => {
               <!-- SO SBO Button -->
               <button
                 type="button"
-                :disabled="!isOperVerified || !isMonVerified || execState >= 1 || isWaitingResponse"
+                :disabled="!isOperVerified || (isSupervisedYk && !isMonVerified) || execState >= 1 || isWaitingResponse"
                 class="w-full py-2 px-3 font-bold text-xs flex items-center justify-center gap-1.5 border transition-colors cursor-pointer"
-                :class="(!isOperVerified || !isMonVerified || execState >= 1)
+                :class="(!isOperVerified || (isSupervisedYk && !isMonVerified) || execState >= 1)
                   ? 'opacity-60 bg-[#ded5bf] border-[#c4baa4] text-slate-600 cursor-not-allowed'
                   : 'bg-blue-700 hover:bg-blue-600 border-blue-800 text-white'"
                 @click="handlePrevProc"
               >
                 <RefreshCw v-if="isWaitingResponse && execState === 0" class="w-3.5 h-3.5 animate-spin" />
                 <Check v-else-if="execState >= 1" class="w-3.5 h-3.5 text-emerald-200 stroke-[3]" />
-                <span>{{ execState >= 1 ? '遥控预置成功' : '1. 下发遥控预置' }}</span>
+                <span>
+                  {{
+                    execState >= 1
+                      ? '遥控预置成功'
+                      : (isWaitingResponse && execState === 0
+                          ? (prevWaitSeconds > 0 ? `预置保持中 (${prevWaitSeconds}s)...` : '下发遥控预置中...')
+                          : '1. 下发遥控预置')
+                  }}
+                </span>
               </button>
 
               <!-- DO Execution Button -->
@@ -694,8 +764,14 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Status / Countdown (Clean, minimal) -->
-          <div v-if="remainingTime < 30 || isWaitingResponse || execState > 0" class="mt-3 p-2 bg-white border border-[#c4baa4] text-center">
-            <div v-if="isWaitingResponse || execState === 2" class="mb-1">
+          <div v-if="remainingTime < 30 || prevWaitSeconds > 0 || isWaitingResponse || execState > 0" class="mt-3 p-2 bg-white border border-[#c4baa4] text-center">
+            <div v-if="isWaitingResponse && execState === 0 && prevWaitSeconds > 0" class="mb-1">
+              <span class="text-xs text-slate-600 block mb-0.5">预置稳态等待倒计时:</span>
+              <span class="text-xl font-mono font-bold text-blue-700 tracking-wider">
+                {{ prevWaitSeconds }}s
+              </span>
+            </div>
+            <div v-else-if="(isWaitingResponse && execState === 2) || execState === 2" class="mb-1">
               <span class="text-xs text-slate-600 block mb-0.5">变位校验倒计时:</span>
               <span class="text-xl font-mono font-bold text-black tracking-wider">
                 {{ remainingTime }}s

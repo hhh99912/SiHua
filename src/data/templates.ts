@@ -54,7 +54,7 @@ const SMART_FACTORY_COMPONENTS: ScreenComponent[] = [
   {
     id: 'comp-kpi-01',
     name: '今日累计产量',
-    type: 'metric-flipper',
+    type: 'metric-float',
     category: 'metrics',
     x: 30,
     y: 100,
@@ -63,11 +63,13 @@ const SMART_FACTORY_COMPONENTS: ScreenComponent[] = [
     rotation: 0,
     zIndex: 5,
     style: {
-      fill: 'rgba(10, 22, 38, 0.85)',
-      stroke: '#00f2ff',
-      strokeWidth: 1,
+      fill: 'transparent',
+      stroke: 'transparent',
+      strokeWidth: 0,
       textColor: '#00f2ff',
-      themePreset: 'cyber-cyan'
+      fontSize: 28,
+      decimals: 0,
+      trimZeros: true
     },
     data: {
       datasetId: 'ds-factory-telemetry',
@@ -164,7 +166,7 @@ const SMART_FACTORY_COMPONENTS: ScreenComponent[] = [
   {
     id: 'comp-line-01',
     name: '实时功率/温度遥测折线',
-    type: 'chart-line',
+    type: 'chart-realtime-curve',
     category: 'charts',
     x: 30,
     y: 220,
@@ -173,26 +175,32 @@ const SMART_FACTORY_COMPONENTS: ScreenComponent[] = [
     rotation: 0,
     zIndex: 4,
     style: {
-      fill: 'rgba(12, 22, 37, 0.9)',
+      fill: '#000000',
       stroke: '#00f2ff',
       strokeWidth: 1,
-      borderRadius: 8
+      textColor: '#ffffff'
+    },
+    customProps: {
+      title: '主轴功率动态变化 (kW)',
+      unit: 'kW',
+      timePace: 300,
+      axisFontSize: 12,
+      smooth: true,
+      showArea: false,
+      showLegend: true,
+      points: [
+        { id: 62000001, name: 'A相电流', category: 'yc', color: '#00f2ff', unit: 'A', facName: '示范站', bayName: '10kV进线', devName: '测控装置' }
+      ]
     },
     data: {
       datasetId: 'ds-factory-telemetry',
-      mapping: {
-        titleKey: '主轴功率动态变化 (kW)',
-        categoriesKey: 'series_time',
-        seriesKey: 'series_power',
-        unitKey: 'kW',
-        thresholdMax: 855
-      }
+      mapping: {}
     }
   },
   {
     id: 'comp-bar-01',
     name: '工序产出柱状图',
-    type: 'chart-bar',
+    type: 'chart-realtime-bar',
     category: 'charts',
     x: 30,
     y: 620,
@@ -201,23 +209,26 @@ const SMART_FACTORY_COMPONENTS: ScreenComponent[] = [
     rotation: 0,
     zIndex: 4,
     style: {
-      fill: 'rgba(12, 22, 37, 0.9)',
+      fill: '#000000',
       stroke: '#00e5a3',
       strokeWidth: 1,
-      borderRadius: 8
+      textColor: '#ffffff'
+    },
+    customProps: {
+      barWidth: 26,
+      showValueLabel: true,
+      showLegend: false,
+      points: [
+        { id: 62000001, name: 'A相电流', category: 'yc', color: '#00f2ff', unit: 'A', facName: '示范站', bayName: '10kV进线', devName: '测控装置' }
+      ]
     },
     data: {
       datasetId: 'ds-factory-telemetry',
-      mapping: {
-        titleKey: '车间各工段实时产量分布',
-        categoriesKey: 'series_categories',
-        seriesKey: 'series_line_output',
-        unitKey: '件'
-      }
+      mapping: {}
     }
   },
 
-  // Center Area: SCADA Topology & Gauge
+  // Center Area: SCADA Topology
   {
     id: 'comp-border-center',
     name: '中控主透镜框',
@@ -237,33 +248,6 @@ const SMART_FACTORY_COMPONENTS: ScreenComponent[] = [
     data: {
       mapping: {
         titleKey: '车间主轴与核心流体动力拓扑'
-      }
-    }
-  },
-  {
-    id: 'comp-gauge-01',
-    name: '主轴转速工控表盘',
-    type: 'chart-gauge',
-    category: 'charts',
-    x: 630,
-    y: 270,
-    width: 320,
-    height: 260,
-    rotation: 0,
-    zIndex: 6,
-    style: {
-      fill: 'rgba(13, 27, 42, 0.8)',
-      stroke: '#00f2ff',
-      strokeWidth: 1,
-      themePreset: 'cyber-cyan'
-    },
-    data: {
-      datasetId: 'ds-factory-telemetry',
-      mapping: {
-        titleKey: '主轴转速',
-        valueKey: 'spindle_speed_rpm',
-        unitKey: 'RPM',
-        thresholdMax: 4000
       }
     }
   },
@@ -340,69 +324,13 @@ const SMART_FACTORY_COMPONENTS: ScreenComponent[] = [
       stroke: '#00f2ff',
       strokeWidth: 1
     },
-    data: {
-      datasetId: 'ds-factory-telemetry',
-      mapping: {
-        titleKey: '全厂 12 个智能工段执行状态监测'
+      data: {
+        datasetId: 'ds-factory-telemetry',
+        mapping: {
+          titleKey: '全厂 12 个智能工段执行状态监测'
+        }
       }
     }
-  },
-
-  // Right Section - Alarms and Pie
-  {
-    id: 'comp-pie-01',
-    name: '能源占比环形图',
-    type: 'chart-pie',
-    category: 'charts',
-    x: 1330,
-    y: 220,
-    width: 560,
-    height: 380,
-    rotation: 0,
-    zIndex: 4,
-    style: {
-      fill: 'rgba(12, 22, 37, 0.9)',
-      stroke: '#f59e0b',
-      strokeWidth: 1,
-      borderRadius: 8
-    },
-    data: {
-      datasetId: 'ds-energy-grid',
-      mapping: {
-        titleKey: '厂区能耗构成与峰谷分布',
-        categoriesKey: 'series_tank_names',
-        seriesKey: 'series_tank_compare',
-        unitKey: '%'
-      }
-    }
-  },
-  {
-    id: 'comp-alarm-01',
-    name: '实时遥测与工况统计',
-    type: 'chart-bar',
-    category: 'charts',
-    x: 1330,
-    y: 620,
-    width: 560,
-    height: 420,
-    rotation: 0,
-    zIndex: 4,
-    style: {
-      fill: 'rgba(12, 22, 37, 0.9)',
-      stroke: '#00f2ff',
-      strokeWidth: 1,
-      borderRadius: 8
-    },
-    data: {
-      datasetId: 'ds-energy-grid',
-      mapping: {
-        titleKey: '工控系统运行负荷分布',
-        categoriesKey: 'series_tank_names',
-        seriesKey: 'series_tank_compare',
-        unitKey: '%'
-      }
-    }
-  }
 ];
 
 const DEFAULT_SCREEN_CONFIG: ScreenConfig = {
@@ -516,7 +444,7 @@ export const PRESET_TEMPLATES: TemplateMeta[] = [
         {
           id: 'chem-flow-chart',
           name: '瞬时流量时序折线',
-          type: 'chart-line',
+          type: 'chart-realtime-curve',
           category: 'charts',
           x: 820,
           y: 160,
@@ -524,37 +452,18 @@ export const PRESET_TEMPLATES: TemplateMeta[] = [
           height: 480,
           rotation: 0,
           zIndex: 4,
-          style: { fill: 'rgba(15, 23, 42, 0.9)', stroke: '#38bdf8', strokeWidth: 1 },
+          style: { fill: '#000000', stroke: '#38bdf8', strokeWidth: 1, textColor: '#ffffff' },
+          customProps: {
+            title: '主管网实时流速时序图 (L/min)',
+            unit: 'L/min',
+            timePace: 300,
+            smooth: true,
+            showLegend: true,
+            points: []
+          },
           data: {
             datasetId: 'ds-chemical-tanks',
-            mapping: {
-              titleKey: '主管网实时流速时序图 (L/min)',
-              categoriesKey: 'series_flow',
-              seriesKey: 'series_flow',
-              unitKey: 'L/min'
-            }
-          }
-        },
-        {
-          id: 'chem-alarms',
-          name: '储运实时监测数据走势',
-          type: 'chart-line',
-          category: 'charts',
-          x: 100,
-          y: 670,
-          width: 1720,
-          height: 360,
-          rotation: 0,
-          zIndex: 4,
-          style: { fill: 'rgba(15, 23, 42, 0.95)', stroke: '#00f2ff', strokeWidth: 1 },
-          data: {
-            datasetId: 'ds-energy-grid',
-            mapping: {
-              titleKey: '危化品储运安全实时压力走势',
-              categoriesKey: 'series_time',
-              seriesKey: 'series_flow',
-              unitKey: 'MPa'
-            }
+            mapping: {}
           }
         }
       ]
@@ -596,7 +505,7 @@ export const PRESET_TEMPLATES: TemplateMeta[] = [
         {
           id: 'eng-kpi-solar',
           name: '光伏实时出力',
-          type: 'metric-flipper',
+          type: 'metric-float',
           category: 'metrics',
           x: 60,
           y: 120,
@@ -604,7 +513,7 @@ export const PRESET_TEMPLATES: TemplateMeta[] = [
           height: 120,
           rotation: 0,
           zIndex: 5,
-          style: { fill: 'rgba(6, 20, 24, 0.9)', stroke: '#10b981', textColor: '#10b981' },
+          style: { fill: 'transparent', stroke: 'transparent', textColor: '#10b981', fontSize: 32 },
           data: { datasetId: 'ds-energy-grid', mapping: { titleKey: '光伏实时出力 (kW)', valueKey: 'solar_power_kw', unitKey: 'kW' } }
         },
         {
@@ -624,7 +533,7 @@ export const PRESET_TEMPLATES: TemplateMeta[] = [
         {
           id: 'eng-chart-solar',
           name: '光伏与用电负荷对比',
-          type: 'chart-line',
+          type: 'chart-realtime-curve',
           category: 'charts',
           x: 60,
           y: 270,
@@ -632,37 +541,18 @@ export const PRESET_TEMPLATES: TemplateMeta[] = [
           height: 420,
           rotation: 0,
           zIndex: 4,
-          style: { fill: 'rgba(6, 20, 24, 0.9)', stroke: '#10b981' },
+          style: { fill: '#000000', stroke: '#10b981', textColor: '#ffffff' },
+          customProps: {
+            title: '光伏出力 (kW) 与全厂用电负荷动态曲线',
+            unit: 'kW',
+            timePace: 300,
+            smooth: true,
+            showLegend: true,
+            points: []
+          },
           data: {
             datasetId: 'ds-energy-grid',
-            mapping: {
-              titleKey: '光伏出力 (kW) 与全厂用电负荷动态曲线',
-              seriesKey: 'series_solar',
-              categoriesKey: 'series_load',
-              unitKey: 'kW'
-            }
-          }
-        },
-        {
-          id: 'eng-pie-sources',
-          name: '供电结构分布',
-          type: 'chart-pie',
-          category: 'charts',
-          x: 950,
-          y: 270,
-          width: 900,
-          height: 420,
-          rotation: 0,
-          zIndex: 4,
-          style: { fill: 'rgba(6, 20, 24, 0.9)', stroke: '#06b6d4' },
-          data: {
-            datasetId: 'ds-energy-grid',
-            mapping: {
-              titleKey: '园区绿电与市网消纳配比',
-              categoriesKey: 'series_tank_names',
-              seriesKey: 'series_tank_compare',
-              unitKey: '%'
-            }
+            mapping: {}
           }
         }
       ]

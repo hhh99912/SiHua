@@ -37,7 +37,6 @@ const svgContent = computed(() => {
   <div 
     class="w-full h-full flex items-center justify-center relative overflow-hidden select-none"
     :style="{
-      opacity: component.style.opacity ?? 1,
       filter: 'none'
     }"
   >

@@ -480,8 +480,19 @@ export class ScadaCrashMonitor {
   public attachWindow(win: BrowserWindow) {
     if (!win || win.isDestroyed()) return;
 
+    let isWinClosing = false;
+    win.once('close', () => {
+      isWinClosing = true;
+    });
+
     // 1. 渲染进程异常消失 (OOM, killed, crashed)
     win.webContents.on('render-process-gone', (_event, details) => {
+      // 窗口主动关闭或正常退出时不再视为崩溃，严禁在 teardown 阶段弹出同步 GTK 对话框引发段错误
+      if (isWinClosing || win.isDestroyed() || details.reason === 'clean-exit') {
+        this.logBlackboxLine(`[INFO_RENDERER_EXIT] 渲染器随窗口关闭正常退出: reason=${details.reason}`);
+        return;
+      }
+
       console.error('[CrashMonitor] 渲染器进程消失 (render-process-gone):', details);
       this.recordCrashEvent({
         type: 'render-process-gone',
@@ -489,24 +500,37 @@ export class ScadaCrashMonitor {
         exitCode: details.exitCode
       });
 
-      // 如果是 OOM 或崩溃，弹出明确提示而不是让用户懵逼面对重启
-      try {
-        dialog.showErrorBox(
-          'SCADA 界面渲染器发生异常中断',
-          `原因: ${details.reason} (退出代码: ${details.exitCode})\n\n` +
-          `黑匣子已将现场内存快照与诊断日志安全写入 logs/ 目录。\n` +
-          `建议重新载入界面或通过 deploy/linx-crash-diagnose.sh 查看工控机状态。`
-        );
-      } catch {}
+      // 严禁在事件回调内同步调用无父窗口的 dialog.showErrorBox（Linux 下会触发 GtkDialog mapped without a transient parent 并阻塞导致其它窗口 unresponsive/段错误）
+      // 仅在存在有效未销毁父窗口时异步提示，否则仅写黑匣子日志
+      setImmediate(() => {
+        try {
+          const parentWin = this.getWindowFn ? this.getWindowFn() : null;
+          if (parentWin && !parentWin.isDestroyed()) {
+            dialog.showMessageBox(parentWin, {
+              type: 'error',
+              title: 'SCADA 界面渲染器异常中断',
+              message: `子模块渲染器意外中断 (${details.reason})`,
+              detail: `退出代码: ${details.exitCode}\n黑匣子已将内存快照与诊断日志写入 logs/ 目录。`,
+              buttons: ['确定']
+            }).catch(() => {});
+          }
+        } catch {}
+      });
     });
 
-    // 2. 界面长时间无响应卡死 (例如 400+ 测点陷入死循环)
+    // 2. 界面长时间无响应卡死 (例如大数据量或死循环)
     win.webContents.on('unresponsive', () => {
-      console.warn('[CrashMonitor] 警告: SCADA 渲染界面长时间无响应 (unresponsive)');
-      this.logBlackboxLine('[WARN_UNRESPONSIVE] 渲染界面主线程卡顿超过警戒阈值');
+      if (isWinClosing || win.isDestroyed()) return;
+      let winTitle = '';
+      try {
+        winTitle = win.getTitle();
+      } catch {}
+      console.warn(`[CrashMonitor] 警告: SCADA 渲染界面长时间无响应 (unresponsive)${winTitle ? ` [${winTitle}]` : ''}`);
+      this.logBlackboxLine(`[WARN_UNRESPONSIVE] 渲染界面主线程卡顿超过警戒阈值${winTitle ? ` [${winTitle}]` : ''}`);
     });
 
     win.webContents.on('responsive', () => {
+      if (isWinClosing || win.isDestroyed()) return;
       this.logBlackboxLine('[INFO_RESPONSIVE] 渲染界面已从卡顿状态恢复响应');
     });
   }

@@ -56,6 +56,13 @@ export interface ElectronAPI {
     setIndexScreen: (payload: { indexScreenName: string; indexScreenId: string }) => Promise<{ success: boolean; error?: string }>;
     openDir: () => Promise<{ success: boolean; dir?: string; error?: string }>;
   };
+  reports?: {
+    loadAll: () => Promise<{ success: boolean; reports: any[]; storageDir: string; absolutePath?: string; count: number; files: string[]; error?: string }>;
+    saveOne: (payload: { report: any; oldName?: string }) => Promise<{ success: boolean; filename?: string; filePath?: string; report?: any; error?: string }>;
+    rename: (payload: { oldName: string; newName: string }) => Promise<{ success: boolean; filename?: string; error?: string }>;
+    deleteOne: (name: string) => Promise<{ success: boolean; filename?: string; error?: string }>;
+    openDir: () => Promise<{ success: boolean; dir?: string; error?: string }>;
+  };
   models?: {
     loadAll: () => Promise<{ success: boolean; models?: any[]; templates?: any[]; storageDir: string; count: number; files: string[] }>;
     saveOne: (payload: any) => Promise<{ success: boolean; filename?: string; storageDir?: string; error?: string }>;

@@ -11,7 +11,7 @@ import {
   ChevronRight,
   X,
   Copy,
-  ArrowDownCircle
+  AlertTriangle
 } from 'lucide-vue-next';
 import {
   scadaFacilities,
@@ -125,8 +125,10 @@ const totalTableWidth = computed(() => {
 });
 
 // ============================================================================
-// 2. 时间区间格式化与默认范围 (默认：3天前 ~ 当前+1天，精确到秒)
+// 2. 时间区间格式化与默认范围 (默认：最近 2 小时，避免一次拉取数天全表卡死凝思 MySQL)
 // ============================================================================
+const DEFAULT_HOURS_RANGE = 2;
+
 const formatDateTime = (date: Date): string => {
   const pad = (n: number) => String(n).padStart(2, '0');
   const y = date.getFullYear();
@@ -146,11 +148,17 @@ const parseTimestamp = (dtStr: string): number => {
 };
 
 const initNow = new Date();
-const initStart = new Date(initNow.getTime() - 3 * 24 * 3600 * 1000);
-const initEnd = new Date(initNow.getTime() + 24 * 3600 * 1000);
+const initStart = new Date(initNow.getTime() - DEFAULT_HOURS_RANGE * 3600 * 1000);
 
 const startDate = ref(formatDateTime(initStart));
-const endDate = ref(formatDateTime(initEnd));
+const endDate = ref(formatDateTime(initNow));
+
+const selectedSpanHours = computed(() => {
+  const s = parseTimestamp(startDate.value);
+  const e = parseTimestamp(endDate.value);
+  if (!s || !e || e <= s) return 0;
+  return (e - s) / 3600;
+});
 
 const applyQuickTimeRange = (hours: number) => {
   const n = new Date();
@@ -161,12 +169,20 @@ const applyQuickTimeRange = (hours: number) => {
 
 // ============================================================================
 // 3. 元数据字典 (GET /api/scada/warn/tree_meta，过滤掉 308 故障推理结果)
+//    参照深瑞后台：默认优先勾选核心告警表，排除遥测越限/工况等高频刷屏巨表，按需再全选
 // ============================================================================
+const CORE_ALARM_TABLE_NOS = [43, 55, 362, 50, 51, 47, 48, 49, 167, 365];
+
 const levelOptions = ref<ScadaWarnTreeMetaLevel[]>([...SCADA_HISTORY_LEVEL_DICT]);
 const typeOptions = ref<ScadaWarnTreeMetaType[]>([...SCADA_HISTORY_TABLE_DICT]);
 
 const selectedLevelIds = ref<number[]>(SCADA_HISTORY_LEVEL_DICT.map(l => l.id));
-const selectedTableNos = ref<number[]>(SCADA_HISTORY_TABLE_DICT.map(t => t.table_no));
+const getDefaultCoreTables = (list: ScadaWarnTreeMetaType[]): number[] => {
+  const availableSet = new Set(list.map(t => t.table_no));
+  const core = CORE_ALARM_TABLE_NOS.filter(no => availableSet.has(no));
+  return core.length > 0 ? core : list.map(t => t.table_no);
+};
+const selectedTableNos = ref<number[]>(getDefaultCoreTables(SCADA_HISTORY_TABLE_DICT));
 
 const loadTreeMeta = async () => {
   const res = await fetchScadaWarnTreeMeta();
@@ -184,7 +200,7 @@ const loadTreeMeta = async () => {
           name: t.name,
           group: t.group || presetMap.get(t.table_no)?.group || '其它业务大类'
         }));
-      selectedTableNos.value = typeOptions.value.map(t => t.table_no);
+      selectedTableNos.value = getDefaultCoreTables(typeOptions.value);
     }
   }
 };
@@ -400,6 +416,10 @@ const toggleTypeGroupSelection = (items: ScadaWarnTreeMetaType[], allSelected: b
   }
 };
 
+const selectCoreTypes = () => {
+  selectedTableNos.value = getDefaultCoreTables(typeOptions.value);
+};
+
 const selectAllTypes = () => {
   selectedTableNos.value = typeOptions.value.map(t => t.table_no);
 };
@@ -409,9 +429,16 @@ const clearAllTypes = () => {
 };
 
 const typeSummaryText = computed(() => {
-  if (selectedTableNos.value.length === 0) return '常规全选 (默认)';
+  if (selectedTableNos.value.length === 0) return '未选类型 (请勾选)';
   if (selectedTableNos.value.length === typeOptions.value.length) {
     return `全部类型 (${typeOptions.value.length})`;
+  }
+  const coreSet = getDefaultCoreTables(typeOptions.value);
+  if (
+    selectedTableNos.value.length === coreSet.length &&
+    coreSet.every(no => selectedTableNos.value.includes(no))
+  ) {
+    return `核心告警 (${coreSet.length}类·快)`;
   }
   if (selectedTableNos.value.length === 1) {
     const found = typeOptions.value.find(t => t.table_no === selectedTableNos.value[0]);
@@ -421,124 +448,398 @@ const typeSummaryText = computed(() => {
 });
 
 // ============================================================================
-// 6. 核心查询与【继续查询】逻辑 (POST /api/scada/warn/history)
+// 6. 极简单并发批查 + 前端纯内存秒切分页 (POST /api/scada/warn/history)
+//    每次【查询】仅发 1 次请求拉取最多 500 条，页码切换全在前端内存毫秒级完成；
+//    翻到末尾且服务端仍有更早记录(has_more)时，点击【下一页】再单次游标接力加载。
 // ============================================================================
+const BATCH_FETCH_SIZE = 500;
+const MAX_CACHED_RECORDS = 5000;
+
 const searchText = ref('');
 const currentPage = ref<number>(1);
-const pageSize = ref<number>(200);
-const totalPages = ref<number>(1);
+const pageSize = ref<number>(100);
 const jumpPageInput = ref<string>('1');
 const isSearching = ref(false);
-const isContinuing = ref(false);
-const historyRecords = ref<ScadaHistoryWarnItem[]>([]);
-const totalRecords = ref(0);
+const loadedRecords = ref<ScadaHistoryWarnItem[]>([]);
 const hasSearched = ref(false);
+const hasMoreFromBackend = ref(false);
+const nextCursorEndSec = ref<number>(0);
+const activeWindowStartSec = ref<number>(0);
+const activeWindowEndSec = ref<number>(0);
+const queryErrorMsg = ref<string>('');
 
-const buildQueryPayload = (targetPage = currentPage.value) => {
-  const startSec = parseTimestamp(startDate.value);
-  const endSec = parseTimestamp(endDate.value) || Math.floor(Date.now() / 1000);
+interface HistoryFilterSnapshot {
+  startSec: number;
+  endSec: number;
+  facIds: number[];
+  bayIds: number[];
+  devIds: number[];
+  levelIds: number[];
+  tableNos: number[];
+  keyword: string;
+}
 
-  const facIdsPayload =
-    selectedFacIds.value.length === facilityList.value.length ? [] : [...selectedFacIds.value];
-  const bayIdsPayload =
-    selectedBayIds.value.length === availableBays.value.length ? [] : [...selectedBayIds.value];
-  const devIdsPayload =
-    selectedDevIds.value.length === availableDevices.value.length ? [] : [...selectedDevIds.value];
-  const levelIdsPayload =
-    selectedLevelIds.value.length === levelOptions.value.length ? [] : [...selectedLevelIds.value];
-  const tableNosPayload =
-    selectedTableNos.value.length === typeOptions.value.length ? [] : [...selectedTableNos.value];
+let lastQuerySnapshot: HistoryFilterSnapshot | null = null;
+let activeQueryAbortController: AbortController | null = null;
+let activeRequestSeq = 0;
 
-  return {
-    start_time: startSec > 0 ? startSec : undefined,
-    end_time: endSec > 0 ? endSec : undefined,
-    search_type: 0,
-    page: targetPage,
-    page_size: pageSize.value,
-    fac_ids: facIdsPayload,
-    bay_ids: bayIdsPayload,
-    dev_ids: devIdsPayload,
-    level_ids: levelIdsPayload,
-    table_nos: tableNosPayload,
-    keyword: searchText.value.trim()
-  };
+const abortLocalHistoryQuery = () => {
+  activeRequestSeq++;
+  if (activeQueryAbortController) {
+    try { activeQueryAbortController.abort(); } catch {}
+    activeQueryAbortController = null;
+  }
 };
 
-// 【查询】
-const executeHistorySearch = async (targetPage = 1) => {
+const totalLoadedCount = computed<number>(() => loadedRecords.value.length);
+
+const totalPages = computed<number>(() => {
+  return Math.max(1, Math.ceil(loadedRecords.value.length / Math.max(1, pageSize.value)));
+});
+
+const pagedHistoryRecords = computed<ScadaHistoryWarnItem[]>(() => {
+  const safePage = Math.min(Math.max(1, currentPage.value), totalPages.value);
+  const start = (safePage - 1) * pageSize.value;
+  return loadedRecords.value.slice(start, start + pageSize.value);
+});
+
+const hasPrevPage = computed<boolean>(() => {
+  return hasSearched.value && currentPage.value > 1;
+});
+
+const hasMoreEarlier = computed<boolean>(() => {
+  return (
+    hasSearched.value &&
+    hasMoreFromBackend.value &&
+    nextCursorEndSec.value > 0 &&
+    loadedRecords.value.length < MAX_CACHED_RECORDS
+  );
+});
+
+const hasNextPage = computed<boolean>(() => {
+  if (!hasSearched.value) return false;
+  return currentPage.value < totalPages.value || hasMoreEarlier.value;
+});
+
+const formatShortWindow = (startSec: number, endSec: number): string => {
+  return `[${formatDateTime(new Date(startSec * 1000)).slice(5)} ~ ${formatDateTime(new Date(endSec * 1000)).slice(5)}]`;
+};
+
+const scrollTableToTop = () => {
+  scrollTop.value = 0;
+  if (tableContainerRef.value) {
+    tableContainerRef.value.scrollTop = 0;
+  }
+};
+
+const resolveNextCursorEnd = (
+  minStartSec: number,
+  currentEndSec: number,
+  backendNextEnd?: number,
+  items?: ScadaHistoryWarnItem[]
+): number => {
+  if (backendNextEnd && backendNextEnd > 0 && backendNextEnd < currentEndSec) {
+    return minStartSec > 0 ? Math.max(minStartSec, backendNextEnd) : backendNextEnd;
+  }
+  if (items && items.length > 0) {
+    let oldestSec = Infinity;
+    for (const item of items) {
+      const ts = (item.record_time && item.record_time > 0)
+        ? item.record_time
+        : ((item.timestamp && item.timestamp > 0) ? item.timestamp : parseTimestamp(item.time));
+      if (ts > 0 && ts < oldestSec) oldestSec = ts;
+    }
+    if (oldestSec < currentEndSec) {
+      return minStartSec > 0 ? Math.max(minStartSec, oldestSec) : oldestSec;
+    }
+  }
+  if (currentEndSec > 1 && (minStartSec <= 0 || currentEndSec - 1 >= minStartSec)) {
+    return currentEndSec - 1;
+  }
+  return 0;
+};
+
+const mergeDedupHistoryRecords = (
+  existing: ScadaHistoryWarnItem[],
+  incoming: ScadaHistoryWarnItem[]
+): ScadaHistoryWarnItem[] => {
+  const seen = new Set<string>();
+  const merged: ScadaHistoryWarnItem[] = [];
+  const pushUnique = (item: ScadaHistoryWarnItem) => {
+    const timeKey = item.record_time && item.record_time > 0 ? item.record_time : item.time;
+    const key = `${timeKey}|${item.msec ?? 0}|${item.table_no}|${item.alias || ''}|${item.content}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push({
+        ...item,
+        index: merged.length + 1
+      });
+    }
+  };
+  for (const item of existing) pushUnique(item);
+  for (const item of incoming) {
+    if (merged.length >= MAX_CACHED_RECORDS) break;
+    pushUnique(item);
+  }
+  return merged;
+};
+
+const createFilterSnapshot = (startSec: number, endSec: number): HistoryFilterSnapshot => ({
+  startSec,
+  endSec,
+  facIds: selectedFacIds.value.length === facilityList.value.length ? [] : [...selectedFacIds.value],
+  bayIds: selectedBayIds.value.length === availableBays.value.length ? [] : [...selectedBayIds.value],
+  devIds: selectedDevIds.value.length === availableDevices.value.length ? [] : [...selectedDevIds.value],
+  levelIds: selectedLevelIds.value.length === levelOptions.value.length ? [] : [...selectedLevelIds.value],
+  tableNos: [...selectedTableNos.value],
+  keyword: searchText.value.trim()
+});
+
+// 【查询】：严格单并发，一次向后台请求最多 500 条并在前端分页展示
+const executeHistorySearch = async () => {
   if (isSearching.value) return;
+
+  if (selectedTableNos.value.length === 0) {
+    queryErrorMsg.value = '请至少勾选 1 种告警类型后再查询';
+    return;
+  }
+
+  const userStartSec = parseTimestamp(startDate.value);
+  const userEndSec = parseTimestamp(endDate.value) || Math.floor(Date.now() / 1000);
+  if (userStartSec > 0 && userEndSec > 0 && userStartSec > userEndSec) {
+    queryErrorMsg.value = '开始时间不能晚于结束时间，请重新选择时间范围';
+    return;
+  }
+
+  abortLocalHistoryQuery();
+  const reqSeq = activeRequestSeq;
+  const controller = new AbortController();
+  activeQueryAbortController = controller;
+
+  const snapshot = createFilterSnapshot(userStartSec, userEndSec);
+  lastQuerySnapshot = snapshot;
+
   isSearching.value = true;
   hasSearched.value = true;
+  queryErrorMsg.value = '';
   closeAllDropdowns();
 
-  const safeTargetPage = Math.max(1, targetPage);
-
   try {
-    const payload = buildQueryPayload(safeTargetPage);
-    const res = await queryScadaWarnHistory(payload);
-    if (res.success && res.data) {
-      const resPage = res.page ?? safeTargetPage;
-      const resPageSize = res.page_size ?? pageSize.value;
-      const total = res.total ?? res.data.length;
-      const calcTotalPages = res.total_pages ?? Math.max(1, Math.ceil(total / Math.max(1, resPageSize)));
+    const res = await queryScadaWarnHistory({
+      start_time: snapshot.startSec > 0 ? snapshot.startSec : undefined,
+      end_time: snapshot.endSec > 0 ? snapshot.endSec : undefined,
+      search_type: 0,
+      page: 1,
+      page_size: BATCH_FETCH_SIZE,
+      max_rows: BATCH_FETCH_SIZE,
+      fac_ids: snapshot.facIds,
+      bay_ids: snapshot.bayIds,
+      dev_ids: snapshot.devIds,
+      level_ids: snapshot.levelIds,
+      table_nos: snapshot.tableNos,
+      keyword: snapshot.keyword,
+      timeout_ms: 10000,
+      signal: controller.signal
+    });
 
-      currentPage.value = resPage;
-      totalPages.value = calcTotalPages;
-      jumpPageInput.value = String(resPage);
-      totalRecords.value = total;
-
-      historyRecords.value = res.data.map((item, idx) => ({
-        ...item,
-        index: item.index ?? (resPage - 1) * resPageSize + idx + 1
-      }));
-
-      scrollTop.value = 0;
-      if (tableContainerRef.value) {
-        tableContainerRef.value.scrollTop = 0;
-      }
+    if (reqSeq !== activeRequestSeq) return;
+    if (activeQueryAbortController === controller) {
+      activeQueryAbortController = null;
     }
+
+    if (!res.success || !res.data) {
+      if (!res.aborted) {
+        queryErrorMsg.value = res.error || '查询失败，请缩小时间范围或减少勾选表';
+      }
+      return;
+    }
+
+    loadedRecords.value = mergeDedupHistoryRecords([], res.data);
+    currentPage.value = 1;
+    jumpPageInput.value = '1';
+    activeWindowStartSec.value = snapshot.startSec;
+    activeWindowEndSec.value = snapshot.endSec;
+
+    const nextEnd = res.has_more
+      ? resolveNextCursorEnd(snapshot.startSec, snapshot.endSec, res.next_end_time, res.data)
+      : 0;
+    hasMoreFromBackend.value = Boolean(res.has_more && nextEnd > 0 && nextEnd < snapshot.endSec);
+    nextCursorEndSec.value = hasMoreFromBackend.value ? nextEnd : 0;
+
+    scrollTableToTop();
   } catch {
-    // ignore
+    if (reqSeq === activeRequestSeq && !controller.signal.aborted) {
+      queryErrorMsg.value = '查询异常，请检查网络或后台服务状态';
+    }
   } finally {
-    isSearching.value = false;
+    if (reqSeq === activeRequestSeq) {
+      if (activeQueryAbortController === controller) {
+        activeQueryAbortController = null;
+      }
+      isSearching.value = false;
+    }
   }
 };
 
-// 【继续查询】：加载下一页历史告警记录
-const executeContinueSearch = async () => {
-  if (isSearching.value || isContinuing.value) return;
-  if (historyRecords.value.length === 0) {
-    await executeHistorySearch(1);
+// 【加载更早一批】：当用户翻到已缓存最后一页且后端还有更早数据时，单次请求续查并追加
+const loadNextEarlierBatch = async () => {
+  if (isSearching.value || !lastQuerySnapshot || !hasMoreEarlier.value) return;
+
+  const cursorEnd = nextCursorEndSec.value;
+  if (!cursorEnd || (lastQuerySnapshot.startSec > 0 && cursorEnd < lastQuerySnapshot.startSec)) {
+    hasMoreFromBackend.value = false;
+    nextCursorEndSec.value = 0;
     return;
   }
-  if (currentPage.value >= totalPages.value) {
+
+  abortLocalHistoryQuery();
+  const reqSeq = activeRequestSeq;
+  const controller = new AbortController();
+  activeQueryAbortController = controller;
+
+  isSearching.value = true;
+  queryErrorMsg.value = '';
+  closeAllDropdowns();
+
+  try {
+    const res = await queryScadaWarnHistory({
+      start_time: lastQuerySnapshot.startSec > 0 ? lastQuerySnapshot.startSec : undefined,
+      end_time: cursorEnd,
+      search_type: 0,
+      page: 1,
+      page_size: BATCH_FETCH_SIZE,
+      max_rows: BATCH_FETCH_SIZE,
+      fac_ids: lastQuerySnapshot.facIds,
+      bay_ids: lastQuerySnapshot.bayIds,
+      dev_ids: lastQuerySnapshot.devIds,
+      level_ids: lastQuerySnapshot.levelIds,
+      table_nos: lastQuerySnapshot.tableNos,
+      keyword: lastQuerySnapshot.keyword,
+      timeout_ms: 10000,
+      signal: controller.signal
+    });
+
+    if (reqSeq !== activeRequestSeq) return;
+    if (activeQueryAbortController === controller) {
+      activeQueryAbortController = null;
+    }
+
+    if (!res.success || !res.data) {
+      if (!res.aborted) {
+        queryErrorMsg.value = res.error || '继续向更早加载失败，请稍后重试';
+      }
+      return;
+    }
+
+    const prevCount = loadedRecords.value.length;
+    const merged = mergeDedupHistoryRecords(loadedRecords.value, res.data);
+    const addedCount = merged.length - prevCount;
+    loadedRecords.value = merged;
+
+    const nextEnd = res.has_more
+      ? resolveNextCursorEnd(lastQuerySnapshot.startSec, cursorEnd, res.next_end_time, res.data)
+      : 0;
+    const canContinue = Boolean(
+      res.has_more &&
+      nextEnd > 0 &&
+      nextEnd < cursorEnd &&
+      merged.length < MAX_CACHED_RECORDS
+    );
+    hasMoreFromBackend.value = canContinue;
+    nextCursorEndSec.value = canContinue ? nextEnd : 0;
+
+    if (addedCount > 0) {
+      const targetNewPage = Math.min(
+        totalPages.value,
+        Math.floor(prevCount / Math.max(1, pageSize.value)) + 1
+      );
+      currentPage.value = Math.max(1, targetNewPage);
+      jumpPageInput.value = String(currentPage.value);
+      scrollTableToTop();
+    }
+  } catch {
+    if (reqSeq === activeRequestSeq && !controller.signal.aborted) {
+      queryErrorMsg.value = '继续加载异常，请检查网络或后台服务状态';
+    }
+  } finally {
+    if (reqSeq === activeRequestSeq) {
+      if (activeQueryAbortController === controller) {
+        activeQueryAbortController = null;
+      }
+      isSearching.value = false;
+    }
+  }
+};
+
+// 底部纯内存瞬时翻页控制（不发任何多余 HTTP 请求）
+const handleFirstPage = () => {
+  if (isSearching.value || !hasPrevPage.value) return;
+  currentPage.value = 1;
+  jumpPageInput.value = '1';
+  scrollTableToTop();
+};
+
+const handlePrevPage = () => {
+  if (isSearching.value || !hasPrevPage.value) return;
+  currentPage.value = Math.max(1, currentPage.value - 1);
+  jumpPageInput.value = String(currentPage.value);
+  scrollTableToTop();
+};
+
+const handleNextPage = async () => {
+  if (isSearching.value || !hasNextPage.value) return;
+  if (currentPage.value < totalPages.value) {
+    currentPage.value += 1;
+    jumpPageInput.value = String(currentPage.value);
+    scrollTableToTop();
     return;
   }
-  await executeHistorySearch(currentPage.value + 1);
+  await loadNextEarlierBatch();
+};
+
+const handleLastPage = () => {
+  if (isSearching.value || loadedRecords.value.length === 0) return;
+  if (currentPage.value >= totalPages.value) return;
+  currentPage.value = totalPages.value;
+  jumpPageInput.value = String(currentPage.value);
+  scrollTableToTop();
 };
 
 const handleJumpPage = () => {
+  if (isSearching.value || loadedRecords.value.length === 0) {
+    jumpPageInput.value = String(currentPage.value);
+    return;
+  }
   const parsed = parseInt(jumpPageInput.value, 10);
   if (isNaN(parsed)) {
     jumpPageInput.value = String(currentPage.value);
     return;
   }
   const clamped = Math.min(Math.max(1, parsed), totalPages.value);
-  executeHistorySearch(clamped);
+  currentPage.value = clamped;
+  jumpPageInput.value = String(clamped);
+  scrollTableToTop();
 };
 
-// 重置筛选条件
+const handlePageSizeChange = () => {
+  currentPage.value = 1;
+  jumpPageInput.value = '1';
+  scrollTableToTop();
+};
+
+// 重置筛选条件（回到安全默认的最近 2 小时 + 核心告警表）
 const handleReset = () => {
+  if (isSearching.value) return;
   const n = new Date();
-  const s = new Date(n.getTime() - 3 * 24 * 3600 * 1000);
-  const e = new Date(n.getTime() + 24 * 3600 * 1000);
+  const s = new Date(n.getTime() - DEFAULT_HOURS_RANGE * 3600 * 1000);
   startDate.value = formatDateTime(s);
-  endDate.value = formatDateTime(e);
+  endDate.value = formatDateTime(n);
   selectAllTopology();
   selectedLevelIds.value = levelOptions.value.map(l => l.id);
-  selectedTableNos.value = typeOptions.value.map(t => t.table_no);
+  selectedTableNos.value = getDefaultCoreTables(typeOptions.value);
   searchText.value = '';
-  executeHistorySearch(1);
+  queryErrorMsg.value = '';
+  void executeHistorySearch();
 };
 
 // ============================================================================
@@ -634,7 +935,7 @@ const copyText = (text?: string) => {
 
 const handleExportCsv = () => {
   const headers = ['序号', '时间', '毫秒数', '表名', '等级', '告警内容', '操作员/机器', '测点别名'];
-  const rows = historyRecords.value.map((item, idx) => {
+  const rows = loadedRecords.value.map((item, idx) => {
     const lvl = resolveLevelInfo(item);
     return [
       item.index ?? idx + 1,
@@ -680,11 +981,11 @@ const startIndex = computed(() => {
 const endIndex = computed(() => {
   const raw = Math.floor(scrollTop.value / ROW_HEIGHT);
   const visibleCount = Math.ceil(containerHeight.value / ROW_HEIGHT);
-  return Math.min(historyRecords.value.length, raw + visibleCount + OVERSCAN);
+  return Math.min(pagedHistoryRecords.value.length, raw + visibleCount + OVERSCAN);
 });
 
 const visibleHistoryRecords = computed(() => {
-  return historyRecords.value.slice(startIndex.value, endIndex.value);
+  return pagedHistoryRecords.value.slice(startIndex.value, endIndex.value);
 });
 
 const onTableScroll = (e: Event) => {
@@ -719,7 +1020,15 @@ onMounted(async () => {
   updateContainerHeight();
 });
 
+watch(() => props.visible, (val) => {
+  if (!val) {
+    abortLocalHistoryQuery();
+    isSearching.value = false;
+  }
+});
+
 onBeforeUnmount(() => {
+  abortLocalHistoryQuery();
   window.removeEventListener('click', handleGlobalClick);
   window.removeEventListener('resize', updateContainerHeight);
   document.removeEventListener('mousemove', onColResizeMove);
@@ -780,10 +1089,28 @@ onBeforeUnmount(() => {
             />
             <div class="flex items-center gap-1 border-l border-slate-200 pl-1.5 ml-0.5">
               <button
+                @click="applyQuickTimeRange(0.5)"
+                class="px-1.5 py-0.5 text-[11.5px] font-medium bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#cfc5b0] text-slate-700 cursor-pointer"
+              >
+                30分
+              </button>
+              <button
                 @click="applyQuickTimeRange(1)"
                 class="px-1.5 py-0.5 text-[11.5px] font-medium bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#cfc5b0] text-slate-700 cursor-pointer"
               >
                 1小时
+              </button>
+              <button
+                @click="applyQuickTimeRange(2)"
+                class="px-1.5 py-0.5 text-[11.5px] font-medium bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#cfc5b0] text-slate-700 cursor-pointer"
+              >
+                2小时
+              </button>
+              <button
+                @click="applyQuickTimeRange(6)"
+                class="px-1.5 py-0.5 text-[11.5px] font-medium bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#cfc5b0] text-slate-700 cursor-pointer"
+              >
+                6小时
               </button>
               <button
                 @click="applyQuickTimeRange(24)"
@@ -794,6 +1121,7 @@ onBeforeUnmount(() => {
               <button
                 @click="applyQuickTimeRange(72)"
                 class="px-1.5 py-0.5 text-[11.5px] font-medium bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#cfc5b0] text-slate-700 cursor-pointer"
+                title="跨度较大，建议配合分段查询与核心表筛选"
               >
                 近3天
               </button>
@@ -1001,6 +1329,7 @@ onBeforeUnmount(() => {
                 <div class="px-2.5 py-1.5 bg-[#ebe4d4] border-b border-[#cfc5b0] flex items-center justify-between text-[12px] font-medium shrink-0">
                   <span>选择业务大类</span>
                   <div class="flex items-center gap-2">
+                    <button @click="selectCoreTypes" class="text-emerald-700 hover:underline cursor-pointer" title="仅选重要告警/变位/保护/遥控遥调表，跳过高频遥测越限巨表">核心(快)</button>
                     <button @click="selectAllTypes" class="text-sky-700 hover:underline cursor-pointer">全选</button>
                     <button @click="clearAllTypes" class="text-rose-600 hover:underline cursor-pointer">全消</button>
                   </div>
@@ -1068,7 +1397,7 @@ onBeforeUnmount(() => {
             <div class="relative">
               <input
                 v-model="searchText"
-                @keyup.enter="executeHistorySearch(1)"
+                @keyup.enter="executeHistorySearch()"
                 placeholder="关键字 (如 yx10 / 断路器 / 遥控)..."
                 class="h-8 w-56 pl-7 pr-2 bg-white border border-[#b8ad96] text-[13px] font-medium text-slate-900 focus:outline-none focus:border-sky-700"
               />
@@ -1076,34 +1405,25 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- 右侧：核心按钮组 【查询】、【继续查询】 + 重置 / 导出 / 打印 -->
-          <div class="flex items-center gap-1.5 shrink-0">
+          <!-- 右侧：极简查询操作栏 (单并发【查询】 / 重置 / 导出 / 打印) -->
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
             <button
-              @click="executeHistorySearch(1)"
+              @click="executeHistorySearch()"
               :disabled="isSearching"
-              class="h-8 px-3.5 bg-sky-700 hover:bg-sky-800 active:bg-sky-900 border border-sky-950 text-white text-[13.5px] font-medium transition-colors cursor-pointer flex items-center gap-1.5 shadow-2xs disabled:opacity-50"
-              title="按当前条件发起历史告警查询 (POST /api/scada/warn/history)"
+              class="h-8 px-4 bg-sky-700 hover:bg-sky-800 active:bg-sky-900 border border-sky-950 text-white text-[13.5px] font-medium transition-colors cursor-pointer flex items-center gap-1.5 shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed"
+              title="按当前条件检索历史告警 (单次拉取最多 500 条并在前端瞬时分页)"
             >
               <Search class="w-4 h-4" :class="{ 'animate-spin': isSearching }" />
               <span>{{ isSearching ? '查询中...' : '查询' }}</span>
-            </button>
-
-            <button
-              @click="executeContinueSearch"
-              :disabled="isSearching || isContinuing"
-              class="h-8 px-3 bg-[#f2eee3] hover:bg-[#e4dcce] active:bg-[#d8ceb8] border border-[#8c826d] text-slate-900 text-[13.5px] font-medium transition-colors cursor-pointer flex items-center gap-1.5 shadow-2xs disabled:opacity-50"
-              title="从当前已加载的最早记录时间点继续向更早时间查询"
-            >
-              <ArrowDownCircle class="w-4 h-4 text-sky-700" :class="{ 'animate-bounce': isContinuing }" />
-              <span>{{ isContinuing ? '加载中...' : '继续查询' }}</span>
             </button>
 
             <div class="h-5 w-[1px] bg-[#cfc5b0] mx-0.5" />
 
             <button
               @click="handleReset"
-              class="h-8 px-2.5 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-slate-800 text-[13px] font-medium transition-colors cursor-pointer flex items-center gap-1"
-              title="重置所有筛选条件"
+              :disabled="isSearching"
+              class="h-8 px-2.5 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-slate-800 text-[13px] font-medium transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+              title="重置为最近2小时与核心告警表"
             >
               <RotateCcw class="w-3.5 h-3.5 text-slate-700" />
               <span>重置</span>
@@ -1126,6 +1446,20 @@ onBeforeUnmount(() => {
               <Printer class="w-3.5 h-3.5 text-slate-700" />
               <span>打印</span>
             </button>
+          </div>
+        </div>
+
+        <!-- 错误与大跨度提醒提示条 -->
+        <div
+          v-if="queryErrorMsg || selectedSpanHours > 24"
+          class="flex items-center justify-between gap-2 px-2.5 py-1 text-[12px] border"
+          :class="queryErrorMsg ? 'bg-rose-50 border-rose-300 text-rose-800' : 'bg-amber-50 border-amber-300 text-amber-900'"
+        >
+          <div class="flex items-center gap-1.5 truncate">
+            <AlertTriangle class="w-3.5 h-3.5 shrink-0" :class="queryErrorMsg ? 'text-rose-600' : 'text-amber-600'" />
+            <span class="truncate">
+              {{ queryErrorMsg || `当前所选时间跨度 ${selectedSpanHours.toFixed(0)} 小时（每次最多加载 ${BATCH_FETCH_SIZE} 条，可按页向更早续查）` }}
+            </span>
           </div>
         </div>
       </div>
@@ -1232,9 +1566,9 @@ onBeforeUnmount(() => {
           style="scrollbar-gutter: stable; overflow-anchor: none;"
         >
           <div
-            v-if="historyRecords.length > 0"
+            v-if="pagedHistoryRecords.length > 0"
             :style="{
-              height: `${historyRecords.length * ROW_HEIGHT}px`,
+              height: `${pagedHistoryRecords.length * ROW_HEIGHT}px`,
               width: `${totalTableWidth}px`,
               minWidth: '100%',
               position: 'relative'
@@ -1321,66 +1655,75 @@ onBeforeUnmount(() => {
             {{
               isSearching
                 ? '正在向 SCADA 历史库检索数据，请稍候...'
-                : (hasSearched ? '未检索到符合条件的历史告警记录' : '请设置筛选条件后点击【查询】按钮检索历史告警')
+                : (hasSearched
+                    ? (hasMoreEarlier
+                        ? '本批扫描未命中过滤条件，仍有更早记录，可点击下方【下一页】继续向更早检索'
+                        : '未检索到符合条件的历史告警记录')
+                    : '请设置筛选条件后点击【查询】按钮检索历史告警')
             }}
           </div>
         </div>
       </div>
 
       <!-- ===================================================================== -->
-      <!-- 3. 底部状态栏与分页控制条                                             -->
+      <!-- 3. 底部状态栏与纯本地瞬时分页控制条                                     -->
       <!-- ===================================================================== -->
       <div class="h-10 bg-[#ebe4d4] border-t border-[#cfc5b0] px-3 flex items-center justify-between gap-2 shrink-0 select-none text-[13px] font-medium text-slate-800">
         <!-- 左侧统计 -->
         <div class="flex items-center gap-3 truncate">
-          <span>本页: <span class="text-sky-800 font-mono">{{ historyRecords.length }}</span> 条</span>
-          <span>总计: <span class="text-sky-800 font-mono">{{ totalRecords }}</span> 条</span>
+          <span>本页: <span class="text-sky-800 font-mono">{{ pagedHistoryRecords.length }}</span> 条</span>
+          <span>已加载: <span class="text-sky-800 font-mono">{{ totalLoadedCount }}{{ hasMoreEarlier ? '+' : '' }}</span> 条</span>
+          <span v-if="activeWindowStartSec && activeWindowEndSec" class="hidden xl:inline text-slate-500 text-[12px] font-mono">
+            {{ formatShortWindow(activeWindowStartSec, activeWindowEndSec) }}
+          </span>
         </div>
 
         <!-- 中间分页器 -->
         <div class="flex items-center gap-1.5 shrink-0">
           <select
             v-model.number="pageSize"
-            @change="executeHistorySearch(1)"
+            @change="handlePageSizeChange"
             class="h-7 px-1.5 bg-white border border-[#b8ad96] text-[12.5px] font-medium text-slate-800 focus:outline-none cursor-pointer"
-            title="每页显示条数"
+            title="每页前端展示条数 (本地瞬时切换，不重复请求后端)"
           >
+            <option :value="50">50 条/页</option>
             <option :value="100">100 条/页</option>
             <option :value="200">200 条/页</option>
             <option :value="500">500 条/页</option>
-            <option :value="1000">1000 条/页</option>
           </select>
 
           <button
-            @click="executeHistorySearch(1)"
-            :disabled="isSearching || currentPage <= 1"
+            @click="handleFirstPage"
+            :disabled="isSearching || !hasPrevPage"
             class="h-7 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-[12.5px] text-slate-800 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             首页
           </button>
           <button
-            @click="executeHistorySearch(currentPage - 1)"
-            :disabled="isSearching || currentPage <= 1"
+            @click="handlePrevPage"
+            :disabled="isSearching || !hasPrevPage"
             class="h-7 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-[12.5px] text-slate-800 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             上一页
           </button>
 
           <span class="px-2 font-mono text-[12.5px] text-slate-900">
-            第 {{ currentPage }} / {{ totalPages }} 页
+            第 {{ currentPage }} / {{ totalPages }} 页{{ hasMoreEarlier ? ' (仍有更早)' : '' }}
           </span>
 
           <button
-            @click="executeHistorySearch(currentPage + 1)"
-            :disabled="isSearching || currentPage >= totalPages"
+            @click="handleNextPage"
+            :disabled="isSearching || !hasNextPage"
             class="h-7 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-[12.5px] text-slate-800 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            :title="currentPage >= totalPages && hasMoreEarlier ? '拉取更早一批记录' : '下一页'"
           >
-            下一页
+            {{ isSearching ? '加载中...' : (currentPage >= totalPages && hasMoreEarlier ? '下一页(更早)' : '下一页') }}
           </button>
           <button
-            @click="executeHistorySearch(totalPages)"
-            :disabled="isSearching || currentPage >= totalPages"
+            @click="handleLastPage"
+            :disabled="isSearching || loadedRecords.length === 0 || currentPage >= totalPages"
             class="h-7 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-[12.5px] text-slate-800 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            title="跳至当前已加载记录的最后一页"
           >
             末页
           </button>
@@ -1394,8 +1737,8 @@ onBeforeUnmount(() => {
             />
             <button
               @click="handleJumpPage"
-              :disabled="isSearching"
-              class="h-7 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-[12px] text-slate-800 cursor-pointer"
+              :disabled="isSearching || loadedRecords.length === 0"
+              class="h-7 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-[12px] text-slate-800 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               确定
             </button>

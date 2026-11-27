@@ -18,13 +18,15 @@ import {
   BarChart3,
   Plus,
   Database,
-  Edit3
+  Edit3,
+  Table2
 } from 'lucide-vue-next';
 import { ScreenComponent, ScreenConfig, DatasetItem, ScreenItem, ScadaChartPoint } from '../types';
 import { scadaFacilities, findScadaPointDef, getScadaPointDisplayName } from '../utils/scadaClient';
 import { GB_STANDARD_SYMBOLS } from '../data/gbStandardSymbols';
 import { getCustomSymbols } from '../utils/customSymbolStorage';
 import ChartPointAssociationModal from './ChartPointAssociationModal.vue';
+import TableDataAssociationModal from './TableDataAssociationModal.vue';
 
 interface Props {
   component: ScreenComponent | null;
@@ -68,24 +70,42 @@ const cloneComponent = (comp: ScreenComponent | null): ScreenComponent | null =>
 };
 
 // Initialize & Track Props Changes
+const syncDraftFromProps = (comp: ScreenComponent | null) => {
+  if (comp) {
+    draftComponent.value = cloneComponent(comp);
+    if (draftComponent.value) {
+      if (!draftComponent.value.data) draftComponent.value.data = { mapping: {} };
+      if (!draftComponent.value.data.mapping) draftComponent.value.data.mapping = {};
+      if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
+      if (!draftComponent.value.style) draftComponent.value.style = {};
+    }
+    originalComponentJson.value = JSON.stringify(draftComponent.value);
+  } else {
+    draftComponent.value = null;
+    originalComponentJson.value = '';
+  }
+};
+
 watch(
   () => props.component?.id,
   () => {
-    if (props.component) {
-      draftComponent.value = cloneComponent(props.component);
-      if (draftComponent.value) {
-        if (!draftComponent.value.data) draftComponent.value.data = { mapping: {} };
-        if (!draftComponent.value.data.mapping) draftComponent.value.data.mapping = {};
-        if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
-        if (!draftComponent.value.style) draftComponent.value.style = {};
-      }
-      originalComponentJson.value = JSON.stringify(draftComponent.value);
-    } else {
-      draftComponent.value = null;
-      originalComponentJson.value = '';
-    }
+    syncDraftFromProps(props.component);
   },
   { immediate: true }
+);
+
+watch(
+  () => (props.component ? JSON.stringify(props.component) : ''),
+  (newJson) => {
+    if (!props.component) {
+      syncDraftFromProps(null);
+      return;
+    }
+    // 仅当无未提交编辑时，同步外部变更（如测点关联、画布拖动/缩放、磁盘重载）到草稿，防止覆盖新属性
+    if (!isDirty.value && newJson !== originalComponentJson.value) {
+      syncDraftFromProps(props.component);
+    }
+  }
 );
 
 // Determine Dirty Status
@@ -94,6 +114,15 @@ const isDirty = computed(() => {
   return JSON.stringify(draftComponent.value) !== originalComponentJson.value;
 });
 
+// 静默即时同步草稿到画布与工程数据 (用于图表关联测点等弹窗确认即生效的场景)
+const commitChartDraftSilently = () => {
+  if (!draftComponent.value) return;
+  const compToSubmit = cloneComponent(draftComponent.value);
+  if (!compToSubmit) return;
+  emit('update:component', compToSubmit);
+  originalComponentJson.value = JSON.stringify(compToSubmit);
+};
+
 // Commit / Apply Draft Transaction
 const handleApply = () => {
   if (!draftComponent.value) return;
@@ -101,7 +130,24 @@ const handleApply = () => {
   const compToSubmit = cloneComponent(draftComponent.value);
   if (!compToSubmit) return;
 
+  // 遥测小数位与去零属性同步到 style 与 customProps，保证保存和渲染完全一致
+  if (isTelemetry.value) {
+    if (!compToSubmit.style) compToSubmit.style = {};
+    if (!compToSubmit.customProps) compToSubmit.customProps = {};
+    if (typeof compToSubmit.style.decimals === 'number') {
+      compToSubmit.customProps.decimals = compToSubmit.style.decimals;
+    } else if (typeof compToSubmit.customProps.decimals === 'number') {
+      compToSubmit.style.decimals = compToSubmit.customProps.decimals;
+    }
+    if (compToSubmit.style.trimZeros !== undefined) {
+      compToSubmit.customProps.trimZeros = Boolean(compToSubmit.style.trimZeros);
+    } else if (compToSubmit.customProps.trimZeros !== undefined) {
+      compToSubmit.style.trimZeros = Boolean(compToSubmit.customProps.trimZeros);
+    }
+  }
+
   emit('update:component', compToSubmit);
+  draftComponent.value = cloneComponent(compToSubmit);
   originalComponentJson.value = JSON.stringify(compToSubmit);
 
   showSaveToast.value = true;
@@ -111,6 +157,18 @@ const handleApply = () => {
   }, 1800);
 };
 
+const commitIfDirty = (): boolean => {
+  if (isDirty.value) {
+    handleApply();
+    return true;
+  }
+  return false;
+};
+
+defineExpose({
+  commitIfDirty
+});
+
 // Revert / Discard Draft
 const handleCancel = () => {
   if (originalComponentJson.value) {
@@ -118,12 +176,11 @@ const handleCancel = () => {
   }
 };
 
-// Keyboard shortcut Ctrl+S or Cmd+S to submit
+// Keyboard shortcut Ctrl+S or Cmd+S to submit (不阻塞外层磁盘保存流程)
 const handleGlobalKeydown = (e: KeyboardEvent) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     if (isDirty.value) {
       e.preventDefault();
-      e.stopPropagation();
       handleApply();
     }
   }
@@ -179,25 +236,33 @@ const handleOpenEditChartPoint = (pt: ScadaChartPoint, idx: number) => {
   showChartPointModal.value = true;
 };
 
-// 提交测点数据关联 (添加或修改)
+// 提交测点数据关联 (添加或修改后即时生效到画布)
 const handleChartPointModalSubmit = (payload: { point: ScadaChartPoint; targetIndex?: number | null }) => {
-  const pts = ensurePointsArray();
+  if (!draftComponent.value) return;
+  const pts = [...ensurePointsArray()];
   if (payload.targetIndex !== undefined && payload.targetIndex !== null && payload.targetIndex >= 0) {
     pts[payload.targetIndex] = payload.point;
   } else {
-    const existIdx = pts.findIndex((p: any) => p.id === payload.point.id);
+    const existIdx = pts.findIndex(
+      (p: any) => Number(p.id) === Number(payload.point.id) && (p.category || 'yc') === (payload.point.category || 'yc')
+    );
     if (existIdx >= 0) {
       pts[existIdx] = payload.point;
     } else {
       pts.push(payload.point);
     }
   }
+  draftComponent.value.customProps!.points = pts;
   showChartPointModal.value = false;
+  commitChartDraftSilently();
 };
 
 const handleRemovePoint = (index: number) => {
   if (!draftComponent.value?.customProps?.points) return;
-  draftComponent.value.customProps.points.splice(index, 1);
+  const nextPts = [...draftComponent.value.customProps.points];
+  nextPts.splice(index, 1);
+  draftComponent.value.customProps.points = nextPts;
+  commitChartDraftSilently();
 };
 
 // 元件类型特化分类识别
@@ -219,8 +284,60 @@ const isBreakerOrSwitch = computed(() => {
 const isTelemetry = computed(() => {
   if (!draftComponent.value) return false;
   const t = (draftComponent.value.type || '').toLowerCase();
-  return t.includes('metric') || t.includes('floatmetric') || t.includes('telemetry') || t.includes('analog') || t.includes('gauge');
+  if (['metric-clock', 'metric-time-banner', 'metric-clock-analog', 'metric-title', 'metric-data-table', 'metric-yx-board'].includes(t)) return false;
+  return t.includes('metric') || t.includes('floatmetric') || t.includes('telemetry') || t.includes('analog') || t === 'ind-counter';
 });
+
+const isYxBoard = computed(() => draftComponent.value?.type === 'metric-yx-board');
+const isDataTable = computed(() => draftComponent.value?.type === 'metric-data-table' || draftComponent.value?.type === 'metric-yx-board');
+const showTableModal = ref(false);
+
+const tableBoundCount = computed(() => {
+  const cells = draftComponent.value?.customProps?.cells;
+  if (!Array.isArray(cells)) return 0;
+  let count = 0;
+  for (const row of cells) {
+    if (!Array.isArray(row)) continue;
+    for (const cell of row) {
+      if (cell?.mode === 'point' && cell.pointId) count++;
+    }
+  }
+  return count;
+});
+
+const yxTileGap = computed<number>({
+  get: () => {
+    const raw = draftComponent.value?.customProps?.tileGap ?? draftComponent.value?.customProps?.tilePadding ?? 0;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.max(0, Math.min(32, Math.round(n))) : 0;
+  },
+  set: (val: number) => {
+    if (!draftComponent.value) return;
+    if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
+    const n = Number(val);
+    draftComponent.value.customProps.tileGap = Number.isFinite(n) ? Math.max(0, Math.min(32, Math.round(n))) : 0;
+  }
+});
+
+const handleTableModalSubmit = (payload: {
+  rows: number;
+  cols: number;
+  showHeader: boolean;
+  colHeaders: string[];
+  colWidths: number[];
+  cells: any[][];
+}) => {
+  if (!draftComponent.value) return;
+  if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
+  draftComponent.value.customProps.rows = payload.rows;
+  draftComponent.value.customProps.cols = payload.cols;
+  draftComponent.value.customProps.showHeader = payload.showHeader;
+  draftComponent.value.customProps.colHeaders = payload.colHeaders;
+  draftComponent.value.customProps.colWidths = payload.colWidths;
+  draftComponent.value.customProps.cells = payload.cells;
+  showTableModal.value = false;
+  commitChartDraftSilently();
+};
 
 const isTransformer = computed(() => {
   if (!draftComponent.value) return false;
@@ -390,7 +507,7 @@ const availableStates = computed<AvailableStateItem[]>(() => {
   }
 
   // 8. 信号指示灯 / 状态点
-  if (t === 'ctrl-indicator' || comp.category === 'status' || t.includes('indicator') || name.includes('指示灯') || name.includes('信号灯')) {
+  if (t === 'ctrl-indicator' || (comp.category === 'status' && t !== 'metric-yx-board') || t.includes('indicator') || name.includes('指示灯') || name.includes('信号灯')) {
     return [
       { id: 0, matchValue: 0, name: '分闸 / 熄灭 (0)', type: 'open' },
       { id: 1, matchValue: 1, name: '合闸 / 点亮 (1)', type: 'close' },
@@ -610,17 +727,73 @@ const handleTelemetryTextColorChange = (color: string) => {
   }
 };
 
+// 遥测小数保留位数与自动去零双向绑定 (同步 style 与 customProps，杜绝覆盖或遗留旧配置)
+const telemetryDecimals = computed<number>({
+  get: () => {
+    const s = draftComponent.value?.style;
+    const cp = draftComponent.value?.customProps;
+    if (typeof s?.decimals === 'number') return s.decimals;
+    if (typeof cp?.decimals === 'number') return cp.decimals;
+    return 2;
+  },
+  set: (val: number) => {
+    if (!draftComponent.value) return;
+    if (!draftComponent.value.style) draftComponent.value.style = {};
+    if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
+    const n = Math.max(0, Math.min(6, Number.isFinite(val) ? val : 2));
+    draftComponent.value.style.decimals = n;
+    draftComponent.value.customProps.decimals = n;
+  }
+});
+
+const telemetryTrimZeros = computed<boolean>({
+  get: () => {
+    const s = draftComponent.value?.style;
+    const cp = draftComponent.value?.customProps;
+    if (s?.trimZeros !== undefined) return Boolean(s.trimZeros);
+    if (cp?.trimZeros !== undefined) return Boolean(cp.trimZeros);
+    return true;
+  },
+  set: (val: boolean) => {
+    if (!draftComponent.value) return;
+    if (!draftComponent.value.style) draftComponent.value.style = {};
+    if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
+    draftComponent.value.style.trimZeros = Boolean(val);
+    draftComponent.value.customProps.trimZeros = Boolean(val);
+  }
+});
+
+// 组件整体不透明度双向绑定 (0 ~ 1.0)
+const componentOpacity = computed({
+  get: () => {
+    const op = draftComponent.value?.style?.opacity;
+    if (op === undefined || op === null || (op as any) === '') return 1;
+    const n = Number(op);
+    return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+  },
+  set: (val: number) => {
+    if (!draftComponent.value) return;
+    if (!draftComponent.value.style) draftComponent.value.style = {};
+    const n = Number(val);
+    const clamped = Number.isFinite(n) ? Math.max(0, Math.min(1, Number(n.toFixed(2)))) : 1;
+    draftComponent.value.style.opacity = clamped;
+  }
+});
+
 // 按钮标题双向绑定计算属性
 const controlButtonLabel = computed({
   get: () => {
     if (!draftComponent.value) return '';
-    return draftComponent.value.customProps?.label || draftComponent.value.name || '';
+    if (draftComponent.value.style?.buttonText !== undefined) return String(draftComponent.value.style.buttonText);
+    if (draftComponent.value.customProps?.label !== undefined) return String(draftComponent.value.customProps.label);
+    return draftComponent.value.name || '';
   },
   set: (val: string) => {
     if (!draftComponent.value) return;
+    if (!draftComponent.value.style) draftComponent.value.style = {};
     if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
+    draftComponent.value.style.buttonText = val;
     draftComponent.value.customProps.label = val;
-    draftComponent.value.name = val;
   }
 });
 
@@ -648,11 +821,16 @@ const targetScreenId = computed({
 const textLabelContent = computed({
   get: () => {
     if (!draftComponent.value) return '';
-    return draftComponent.value.customProps?.text || draftComponent.value.name || '';
+    if (draftComponent.value.style?.text !== undefined) return String(draftComponent.value.style.text);
+    if (draftComponent.value.customProps?.text !== undefined) return String(draftComponent.value.customProps.text);
+    if (draftComponent.value.data?.staticData?.text !== undefined) return String(draftComponent.value.data.staticData.text);
+    return draftComponent.value.name || '';
   },
   set: (val: string) => {
     if (!draftComponent.value) return;
+    if (!draftComponent.value.style) draftComponent.value.style = {};
     if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
+    draftComponent.value.style.text = val;
     draftComponent.value.customProps.text = val;
   }
 });
@@ -778,18 +956,34 @@ const textLabelContent = computed({
             </div>
           </div>
 
-          <!-- 旋转角度 -->
-          <div class="flex items-center justify-between pt-1 text-xs">
-            <span class="text-black font-extrabold">旋转角度</span>
-            <select
-              v-model.number="draftComponent.rotation"
-              class="bg-white border border-[#b8ad96] rounded px-3 py-1 text-xs text-black font-mono font-bold"
-            >
-              <option :value="0">0°</option>
-              <option :value="90">90°</option>
-              <option :value="180">180°</option>
-              <option :value="270">270°</option>
-            </select>
+          <!-- 旋转角度与不透明度 -->
+          <div class="grid grid-cols-2 gap-2 pt-1 text-xs">
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-black font-extrabold shrink-0">旋转角度</span>
+              <select
+                v-model.number="draftComponent.rotation"
+                class="bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold w-full"
+              >
+                <option :value="0">0°</option>
+                <option :value="90">90°</option>
+                <option :value="180">180°</option>
+                <option :value="270">270°</option>
+              </select>
+            </div>
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-black font-extrabold shrink-0">不透明度</span>
+              <div class="flex items-center gap-1 w-full">
+                <input
+                  v-model.number="componentOpacity"
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  max="1"
+                  class="bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold w-full"
+                />
+                <span class="text-[10px] text-[#5c5446] font-mono shrink-0">{{ Math.round(componentOpacity * 100) }}%</span>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -817,74 +1011,65 @@ const textLabelContent = computed({
           </div>
         </div>
 
-        <!-- 0. SCADA 工业多测点实时曲线 / 实时柱状图 -->
+        <!-- 0. SCADA 工业多测点今日曲线 / 实时柱状图 -->
         <div v-if="isRealtimeChart" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
             <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
               <TrendingUp v-if="draftComponent.type === 'chart-realtime-curve'" class="w-4 h-4 text-sky-800 stroke-[2.2]" />
               <BarChart3 v-else class="w-4 h-4 text-sky-800 stroke-[2.2]" />
-              <span>{{ draftComponent.type === 'chart-realtime-curve' ? '实时曲线配置' : '实时柱状图配置' }}</span>
+              <span>{{ draftComponent.type === 'chart-realtime-curve' ? '今日曲线配置' : '实时柱状图配置' }}</span>
             </div>
             <span class="text-[11px] font-mono text-sky-900 font-bold bg-[#e5decb] px-2 py-0.5 rounded border border-[#b8ad96]">
               已关联 {{ draftComponent.customProps?.points?.length || 0 }} 个测点
             </span>
           </div>
 
-          <!-- 曲线专有配置 -->
+          <!-- 今日曲线专有配置 -->
           <div v-if="draftComponent.type === 'chart-realtime-curve'" class="space-y-2 pt-1 border-t border-[#cfc5b0]">
             <div class="grid grid-cols-2 gap-2">
               <div class="space-y-1">
-                <label class="text-xs text-black font-extrabold">记录时长窗口</label>
+                <label class="text-xs text-black font-extrabold">历史采样步长</label>
                 <select
-                  v-model.number="draftComponent.customProps.timeWindow"
+                  :value="draftComponent.customProps.timePace || 300"
+                  @change="draftComponent.customProps.timePace = Number(($event.target as HTMLSelectElement).value); commitChartDraftSilently();"
                   class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-bold cursor-pointer"
                 >
-                  <option :value="1">最新 1 分钟</option>
-                  <option :value="5">最新 5 分钟</option>
-                  <option :value="10">最新 10 分钟 (标准)</option>
-                  <option :value="30">最新 30 分钟</option>
-                  <option :value="60">最新 60 分钟</option>
+                  <option :value="60">1 分钟 (高密全天)</option>
+                  <option :value="300">5 分钟 (标准)</option>
+                  <option :value="900">15 分钟</option>
+                  <option :value="3600">1 小时</option>
                 </select>
               </div>
 
-              <div class="space-y-1">
-                <label class="text-xs text-black font-extrabold">采样频率</label>
-                <select
-                  v-model.number="draftComponent.customProps.sampleInterval"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-bold cursor-pointer"
-                >
-                  <option :value="1">每 1 秒采 1 点 (标准)</option>
-                  <option :value="2">每 2 秒采 1 点</option>
-                  <option :value="5">每 5 秒采 1 点</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="grid grid-cols-2 gap-2 pt-1">
               <div class="space-y-1">
                 <label class="text-xs text-black font-extrabold">坐标轴数字字号 (px)</label>
                 <input
                   v-model.number="draftComponent.customProps.axisFontSize"
+                  @change="commitChartDraftSilently"
                   type="number"
-                  min="8"
+                  min="9"
                   max="24"
-                  placeholder="默认 10"
+                  placeholder="默认 12"
                   class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
                 />
               </div>
             </div>
 
+            <div class="px-2 py-1 bg-white/80 border border-[#cfc5b0] rounded text-[11px] font-medium text-[#5c5446]">
+              展示范围：今日 00:00 ~ 24:00（运行态固定每 1 分钟自动刷新一次历史库）
+            </div>
+
             <div class="flex items-center justify-between text-xs font-bold text-black pt-1">
               <label class="flex items-center gap-1.5 cursor-pointer">
-                <input type="checkbox" v-model="draftComponent.customProps.smooth" class="rounded text-sky-700" />
+                <input type="checkbox" v-model="draftComponent.customProps.smooth" @change="commitChartDraftSilently" class="rounded text-sky-700" />
                 <span>曲线平滑拟合</span>
               </label>
               <label class="flex items-center gap-1.5 cursor-pointer">
-                <input type="checkbox" v-model="draftComponent.customProps.showArea" class="rounded text-sky-700" />
+                <input type="checkbox" v-model="draftComponent.customProps.showArea" @change="commitChartDraftSilently" class="rounded text-sky-700" />
                 <span>面积着色</span>
               </label>
               <label class="flex items-center gap-1.5 cursor-pointer">
-                <input type="checkbox" v-model="draftComponent.customProps.showLegend" class="rounded text-sky-700" />
+                <input type="checkbox" v-model="draftComponent.customProps.showLegend" @change="commitChartDraftSilently" class="rounded text-sky-700" />
                 <span>显示图例</span>
               </label>
             </div>
@@ -965,12 +1150,14 @@ const textLabelContent = computed({
             <div class="grid grid-cols-2 gap-2">
               <input
                 v-model="draftComponent.customProps.yAxisMin"
+                @change="commitChartDraftSilently"
                 type="number"
                 placeholder="Y轴最小值 (如 0)"
                 class="bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
               />
               <input
                 v-model="draftComponent.customProps.yAxisMax"
+                @change="commitChartDraftSilently"
                 type="number"
                 placeholder="Y轴最大值 (如 100)"
                 class="bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
@@ -1008,6 +1195,7 @@ const textLabelContent = computed({
                   <input
                     type="color"
                     v-model="pt.color"
+                    @change="commitChartDraftSilently"
                     class="w-5 h-5 rounded cursor-pointer border border-[#b8ad96] p-0 bg-transparent shrink-0"
                     title="选择柱体/曲线颜色"
                   />
@@ -1052,6 +1240,150 @@ const textLabelContent = computed({
               <Plus class="w-4 h-4 stroke-[2.5]" />
               <span>添加关联测点 (从厂站装置点表选择)</span>
             </button>
+          </div>
+        </div>
+
+        <!-- 0.5 测点数据表格配置 (遥测电度表格 / 遥信光子牌表格) -->
+        <div v-else-if="isDataTable" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
+          <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
+            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
+              <Table2 class="w-4 h-4 text-sky-800 stroke-[2.2]" />
+              <span>{{ isYxBoard ? '遥信光子牌表格配置' : '遥测电度表格配置' }}</span>
+            </div>
+            <span class="text-[11px] font-mono text-sky-900 font-bold bg-[#e5decb] px-2 py-0.5 rounded border border-[#b8ad96]">
+              已关联 {{ tableBoundCount }} 点
+            </span>
+          </div>
+
+          <button
+            type="button"
+            @click="showTableModal = true"
+            class="w-full py-2 bg-sky-700 hover:bg-sky-800 border border-sky-900 rounded text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
+          >
+            <Database class="w-3.5 h-3.5" />
+            <span>{{ isYxBoard ? '编辑光子牌内容与关联遥信' : '编辑表格内容与批量关联测点' }}</span>
+          </button>
+
+          <div class="p-2 bg-white rounded border border-[#b8ad96] flex items-center justify-between">
+            <span class="text-xs text-black font-extrabold">显示表头行</span>
+            <label class="relative inline-flex items-center cursor-pointer">
+              <input
+                type="checkbox"
+                :checked="isYxBoard ? draftComponent.customProps.showHeader === true : draftComponent.customProps.showHeader !== false"
+                @change="draftComponent.customProps.showHeader = ($event.target as HTMLInputElement).checked"
+                class="sr-only peer"
+              />
+              <div class="w-9 h-5 bg-neutral-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-sky-700"></div>
+            </label>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <div class="space-y-1">
+              <label class="text-xs text-black font-extrabold">字号 (px)</label>
+              <input
+                v-model.number="draftComponent.style.fontSize"
+                type="number"
+                min="10"
+                max="64"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+              />
+            </div>
+            <div v-if="isYxBoard" class="space-y-1">
+              <label class="text-xs text-black font-extrabold">光子牌内间距 (px)</label>
+              <input
+                v-model.number="yxTileGap"
+                type="number"
+                min="0"
+                max="32"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+              />
+            </div>
+            <div v-else class="space-y-1">
+              <label class="text-xs text-black font-extrabold">小数位数</label>
+              <select
+                v-model.number="draftComponent.style.decimals"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-bold cursor-pointer"
+              >
+                <option :value="0">0 位整数</option>
+                <option :value="1">1 位小数</option>
+                <option :value="2">2 位小数</option>
+                <option :value="3">3 位小数</option>
+                <option :value="4">4 位小数</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- 遥信光子牌分合颜色设置 -->
+          <div v-if="isYxBoard" class="space-y-2 pt-1.5 border-t border-[#cfc5b0]">
+            <div class="text-xs text-black font-extrabold">分合状态颜色设置</div>
+            <div class="grid grid-cols-2 gap-2">
+              <div class="space-y-1">
+                <label class="text-[11px] text-black font-extrabold">合位底色 (1)</label>
+                <input
+                  type="color"
+                  :value="draftComponent.customProps.yxOnColor || '#dc2626'"
+                  @input="draftComponent.customProps.yxOnColor = ($event.target as HTMLInputElement).value"
+                  class="w-full h-7 rounded cursor-pointer border border-[#b8ad96] p-0.5 bg-white"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="text-[11px] text-black font-extrabold">合位文字色</label>
+                <input
+                  type="color"
+                  :value="draftComponent.customProps.yxOnTextColor || '#ffffff'"
+                  @input="draftComponent.customProps.yxOnTextColor = ($event.target as HTMLInputElement).value"
+                  class="w-full h-7 rounded cursor-pointer border border-[#b8ad96] p-0.5 bg-white"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="text-[11px] text-black font-extrabold">分位底色 (0)</label>
+                <input
+                  type="color"
+                  :value="draftComponent.customProps.yxOffColor || '#15803d'"
+                  @input="draftComponent.customProps.yxOffColor = ($event.target as HTMLInputElement).value"
+                  class="w-full h-7 rounded cursor-pointer border border-[#b8ad96] p-0.5 bg-white"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="text-[11px] text-black font-extrabold">分位文字色</label>
+                <input
+                  type="color"
+                  :value="draftComponent.customProps.yxOffTextColor || '#ffffff'"
+                  @input="draftComponent.customProps.yxOffTextColor = ($event.target as HTMLInputElement).value"
+                  class="w-full h-7 rounded cursor-pointer border border-[#b8ad96] p-0.5 bg-white"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-1.5 pt-1 border-t border-[#cfc5b0]">
+            <div class="space-y-1">
+              <label class="text-[11px] text-black font-extrabold">底色</label>
+              <input
+                type="color"
+                :value="draftComponent.style.fill || '#000000'"
+                @input="draftComponent.style.fill = ($event.target as HTMLInputElement).value"
+                class="w-full h-7 rounded cursor-pointer border border-[#b8ad96] p-0.5 bg-white"
+              />
+            </div>
+            <div class="space-y-1">
+              <label class="text-[11px] text-black font-extrabold">网格线</label>
+              <input
+                type="color"
+                :value="draftComponent.style.stroke || '#000000'"
+                @input="draftComponent.style.stroke = ($event.target as HTMLInputElement).value"
+                class="w-full h-7 rounded cursor-pointer border border-[#b8ad96] p-0.5 bg-white"
+              />
+            </div>
+            <div class="space-y-1">
+              <label class="text-[11px] text-black font-extrabold">文字色</label>
+              <input
+                type="color"
+                :value="draftComponent.style.textColor || '#ffffff'"
+                @input="draftComponent.style.textColor = ($event.target as HTMLInputElement).value"
+                class="w-full h-7 rounded cursor-pointer border border-[#b8ad96] p-0.5 bg-white"
+              />
+            </div>
           </div>
         </div>
 
@@ -1161,7 +1493,7 @@ const textLabelContent = computed({
               <input
                 v-model.number="draftComponent.style.fontSize"
                 type="number"
-                min="8"
+                min="6"
                 max="300"
                 class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
               />
@@ -1172,7 +1504,7 @@ const textLabelContent = computed({
             <div class="space-y-1">
               <label class="text-xs text-black font-extrabold">小数保留位数</label>
               <select
-                v-model.number="draftComponent.style.decimals"
+                v-model.number="telemetryDecimals"
                 class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold cursor-pointer"
               >
                 <option :value="0">0位 (整数)</option>
@@ -1189,7 +1521,7 @@ const textLabelContent = computed({
                 <label class="flex items-center gap-2 cursor-pointer text-xs font-bold text-black">
                   <input
                     type="checkbox"
-                    v-model="draftComponent.style.trimZeros"
+                    v-model="telemetryTrimZeros"
                     class="rounded border-[#b8ad96] text-sky-700 w-4 h-4 cursor-pointer"
                   />
                   <span>自动剔除 0</span>
@@ -1510,6 +1842,21 @@ const textLabelContent = computed({
       :target-index="chartPointModalTargetIndex"
       @close="showChartPointModal = false"
       @submit="handleChartPointModalSubmit"
+    />
+
+    <!-- 5. 表格内容编辑与批量测点关联弹窗 -->
+    <TableDataAssociationModal
+      v-if="showTableModal && draftComponent"
+      :visible="showTableModal"
+      :table-mode="isYxBoard ? 'yx' : 'telemetry'"
+      :initial-rows="draftComponent.customProps?.rows || 4"
+      :initial-cols="draftComponent.customProps?.cols || 3"
+      :initial-show-header="isYxBoard ? draftComponent.customProps?.showHeader === true : draftComponent.customProps?.showHeader !== false"
+      :initial-headers="draftComponent.customProps?.colHeaders || []"
+      :initial-col-widths="draftComponent.customProps?.colWidths || []"
+      :initial-cells="draftComponent.customProps?.cells || []"
+      @close="showTableModal = false"
+      @submit="handleTableModalSubmit"
     />
   </aside>
 </template>

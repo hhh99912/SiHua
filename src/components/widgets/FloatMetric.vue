@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { ScreenComponent, DatasetItem } from '../../types';
-import { getComponentLiveNumericValue, formatTruncatedNumber, getComponentPointQuality } from '../../utils/scadaResolver';
+import { getComponentLiveNumericValue, formatTruncatedNumber, getComponentPointQuality, isBadCommQuality } from '../../utils/scadaResolver';
 
 interface Props {
   component: ScreenComponent;
@@ -51,7 +51,7 @@ const staticStyle = computed(() => {
   const hasBorder = Boolean(strokeColor && strokeColor !== 'transparent' && strokeWidth > 0);
 
   // Fixed font size and styling
-  const fontSize = style?.fontSize ? `${style.fontSize}px` : '22px';
+  const fontSize = style?.fontSize ? `${style.fontSize}px` : '25px';
   const fontWeight = style?.fontWeight || 'bold';
   const textAlign = style?.textAlign || 'center';
 
@@ -72,31 +72,25 @@ const formattedValue = computed(() => {
   return formatTruncatedNumber(num, staticStyle.value.decimals, staticStyle.value.trimZeros);
 });
 
-// 3. 测点质量状态检查 (quality status=1 表示差/无效，按要求字体一律显示灰色 #94a3b8)
+// 3. 测点通讯质量状态检查 (1:无效/2:坏数据/3:封锁/4:工况退出 表示通讯质量差，字体显示灰色 #94a3b8；其余保持正常配置色)
 const pointQuality = computed(() => {
-  return getComponentPointQuality(props.component);
+  return getComponentPointQuality(props.component, props.previewMode);
 });
 
 const effectiveTextColor = computed(() => {
-  if (props.previewMode && pointQuality.value === 1) {
+  if (props.previewMode && isBadCommQuality(pointQuality.value)) {
     return '#94a3b8';
   }
   return staticStyle.value.textColor;
 });
 
-// 4. Telemetry Font Size (抓手拉伸实时更新与自适应顶满抓手框，无边框纯净显示)
+// 4. Telemetry Font Size (严格遵循顶部/属性面板设定的字号，拖动组件框大小时绝不改变数字大小)
 const dynamicFontSize = computed(() => {
-  const fs = props.component.style?.fontSize;
+  const fs = props.component.style?.fontSize ?? props.component.customProps?.fontSize;
   if (typeof fs === 'number' && fs > 0) {
     return `${fs}px`;
   }
-  const compH = props.component.height || 26;
-  const compW = props.component.width || 72;
-  const valStr = formattedValue.value || '10.00';
-  const charLen = Math.max(3.5, valStr.length);
-  const fitH = Math.floor(compH * 0.88);
-  const fitW = Math.floor((compW - 2) / (charLen * 0.58));
-  return `${Math.max(10, Math.min(fitH, fitW))}px`;
+  return '25px';
 });
 </script>
 

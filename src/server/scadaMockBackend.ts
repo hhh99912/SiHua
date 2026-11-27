@@ -360,8 +360,14 @@ export function handleGetScadaRealtime(reqBody: { yc_ids?: number[]; yx_ids?: nu
  * action: 'prev' (预置), 'exec' (执行), 'cancel' (取消), 'direct' (直接执行)
  * state: 'close' (合), 'open' (分), 'tqh' (同期合), 'yyh' (有压合), 'wyh' (无压合), 'hhh' (合环合), 'tsh' (试验合), 'fg' (复归), 'st' (试跳)
  */
-export function handlePostScadaYk(payload: { yk_id: number; action: string; state: string }): any {
-  const { yk_id, action, state } = payload;
+export function handlePostScadaYk(payload: {
+  yk_id: number;
+  action: string;
+  state: string;
+  operator?: string;
+  monitor?: string;
+}): any {
+  const { yk_id, action, state, operator, monitor } = payload;
   if (!yk_id || !action || !state) {
     return { code: 400, msg: "Missing required fields: yk_id, action, state" };
   }
@@ -397,7 +403,8 @@ export function handlePostScadaYk(payload: { yk_id: number; action: string; stat
 
     // 产生对应的 SCADA 实时告警流水记录
     const timeStr = new Date().toISOString().replace('T', ' ').slice(0, 23);
-    const content = `苏州晟高一体柜 6#开关 调度遥控${isClose ? '合闸' : '分闸'} (执行就位)`;
+    const opSuffix = operator ? ` 操作人:${operator}${monitor ? ` 监护人:${monitor}` : ''}` : '';
+    const content = `苏州晟高一体柜 6#开关 调度遥控${isClose ? '合闸' : '分闸'} (执行就位)${opSuffix}`;
     realtimeWarnList.push({
       seq_id: dynamicSeq++,
       timestamp: Math.floor(Date.now() / 1000),
@@ -442,8 +449,16 @@ export function handlePostScadaYk(payload: { yk_id: number; action: string; stat
  * val: number
  * old_val?: number
  */
-export function handlePostScadaYt(payload: { yt_id: number; action: string; oper: string; val: number; old_val?: number }): any {
-  const { yt_id, action, oper, val, old_val } = payload;
+export function handlePostScadaYt(payload: {
+  yt_id: number;
+  action: string;
+  oper: string;
+  val: number;
+  old_val?: number;
+  operator?: string;
+  monitor?: string;
+}): any {
+  const { yt_id, action, oper, val, operator, monitor } = payload;
   if (!yt_id || !action || !oper) {
     return { code: 400, msg: "Missing required fields: yt_id, action, oper" };
   }
@@ -471,7 +486,8 @@ export function handlePostScadaYt(payload: { yt_id: number; action: string; oper
 
     // 产生对应的 SCADA 实时人工操作流水记录
     const timeStr = new Date().toISOString().replace('T', ' ').slice(0, 23);
-    const content = `苏州晟高一体柜 6YT变压器分接头 遥调设值: ${targetVal}`;
+    const opSuffix = operator ? ` 操作人:${operator}${monitor ? ` 监护人:${monitor}` : ''}` : '';
+    const content = `苏州晟高一体柜 6YT变压器分接头 遥调设值: ${targetVal}${opSuffix}`;
     realtimeWarnList.push({
       seq_id: dynamicSeq++,
       timestamp: Math.floor(Date.now() / 1000),
@@ -1616,4 +1632,198 @@ export function handleGetScadaWarnReport(query: { key_id?: any; timestamp?: any 
   };
 }
 
+/**
+ * 8. POST /api/scada/history/sample - 历史测点采样 / 曲线查询 (模拟实现)
+ */
+export function handlePostScadaHistorySample(body: any) {
+  const parseTs = (v: any, fallback: number): number => {
+    if (typeof v === 'number' && !isNaN(v) && v > 0) return Math.floor(v);
+    if (typeof v === 'string' && v.trim()) {
+      const num = Number(v);
+      if (!isNaN(num) && num > 0) return Math.floor(num);
+      const ms = new Date(v.trim().replace(' ', 'T')).getTime();
+      if (!isNaN(ms)) return Math.floor(ms / 1000);
+    }
+    return fallback;
+  };
 
+  const formatTs = (sec: number): string => {
+    const d = new Date(sec * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const startTime = parseTs(body?.start_time, nowSec - 3600);
+  const endTime = parseTs(body?.end_time, nowSec);
+  const mode = String(body?.mode || 'common');
+  const timePace = Math.max(10, Number(body?.time_pace) || 300);
+
+  const idSet = new Set<number>();
+  for (const list of [body?.ids, body?.yc_ids, body?.dd_ids]) {
+    if (Array.isArray(list)) {
+      for (const raw of list) {
+        const n = Number(raw);
+        if (!isNaN(n) && n > 0) idSet.add(n);
+      }
+    }
+  }
+  const allIds = Array.from(idSet);
+  if (allIds.length === 0 || endTime < startTime) {
+    return {
+      code: 400,
+      msg: allIds.length === 0 ? 'Missing ids/yc_ids/dd_ids' : 'Invalid start_time/end_time'
+    };
+  }
+
+  const series = allIds.map((id) => {
+    const isDd = String(id).startsWith('35');
+    const kind = isDd ? 'dd' : 'yc';
+    const seed = (id % 97) + 1;
+    const baseVal = isDd ? (1200 + seed * 15) : (220 + (seed % 50) * 1.5);
+    const amp = isDd ? 80 : Math.max(5, baseVal * 0.08);
+    const points: any[] = [];
+
+    const step = mode === 'curve' ? timePace : 300;
+    for (let ts = startTime; ts <= endTime; ts += step) {
+      const isFuture = ts > nowSec;
+      if (isFuture) {
+        if (mode === 'curve') {
+          points.push({
+            timestamp: ts,
+            time: formatTs(ts),
+            is_null: true,
+            data_mean: 0,
+            value: null,
+            status: 0
+          });
+        }
+        continue;
+      }
+      const hourAngle = ((ts % 86400) / 86400) * Math.PI * 2;
+      const val = isDd
+        ? Number((baseVal + ((ts - startTime) / 3600) * 12.5).toFixed(2))
+        : Number((baseVal + Math.sin(hourAngle + seed) * amp + Math.cos(hourAngle * 3 + seed) * (amp * 0.35)).toFixed(2));
+      points.push({
+        timestamp: ts,
+        time: formatTs(ts),
+        is_null: false,
+        data_mean: 0,
+        value: val,
+        status: 0
+      });
+    }
+
+    let finalPoints = points;
+    if (mode === 'max' || mode === 'min' || mode === 'max_min') {
+      const valid = points.filter(p => !p.is_null && p.value !== null);
+      if (valid.length === 0) {
+        finalPoints = [];
+      } else {
+        const maxPt = valid.reduce((a, b) => (b.value > a.value ? b : a), valid[0]);
+        const minPt = valid.reduce((a, b) => (b.value < a.value ? b : a), valid[0]);
+        if (mode === 'max') finalPoints = [maxPt];
+        else if (mode === 'min') finalPoints = [minPt];
+        else finalPoints = maxPt.timestamp === minPt.timestamp ? [maxPt] : [maxPt, minPt];
+      }
+    }
+
+    return {
+      id,
+      column_id: isDd ? 24 : 9,
+      kind,
+      name: `${kind}${id}`,
+      ok: true,
+      exceed_limit: false,
+      msg: 'success',
+      total: finalPoints.length,
+      points: finalPoints
+    };
+  });
+
+  return {
+    code: 200,
+    msg: 'success',
+    mode,
+    start_time: startTime,
+    end_time: endTime,
+    series
+  };
+}
+
+/**
+ * 9. POST /api/scada/alterPointName - 批量修改设备测点名称
+ */
+export function handlePostScadaAlterPointName(body: any) {
+  if (!body || typeof body !== 'object') {
+    return { code: 400, msg: 'Invalid JSON request body' };
+  }
+
+  const categories = [
+    { key: 'yc', field: 'yc_points' },
+    { key: 'yx', field: 'yx_points' },
+    { key: 'dd', field: 'dd_points' },
+    { key: 'yk', field: 'yk_points' },
+    { key: 'yt', field: 'yt_points' }
+  ] as const;
+
+  const updateMaps: Record<string, Map<number, string>> = {};
+  let requestedCount = 0;
+
+  for (const cat of categories) {
+    const map = new Map<number, string>();
+    const list = Array.isArray(body[cat.key]) ? body[cat.key] : [];
+    for (const item of list) {
+      const id = Number(item?.id);
+      const name = String(item?.name ?? '').trim();
+      if (!isNaN(id) && id > 0 && name) {
+        map.set(id, name);
+        requestedCount++;
+      }
+    }
+    updateMaps[cat.key] = map;
+  }
+
+  if (requestedCount === 0) {
+    return { code: 400, msg: 'No valid point updates provided' };
+  }
+
+  let updatedCount = 0;
+  const matchedIds = new Set<number>();
+
+  DEFAULT_SCADA_TREE_DATA.facilities.forEach((fac: any) => {
+    (fac.bays || []).forEach((bay: any) => {
+      (bay.cb_devices || []).forEach((dev: any) => {
+        for (const cat of categories) {
+          const map = updateMaps[cat.key];
+          if (map.size === 0) continue;
+          const arr = Array.isArray(dev[cat.field]) ? dev[cat.field] : [];
+          for (const pt of arr) {
+            const ptId = Number(pt.id);
+            if (map.has(ptId)) {
+              pt.name = map.get(ptId)!;
+              matchedIds.add(ptId);
+              updatedCount++;
+            }
+          }
+        }
+      });
+    });
+  });
+
+  const failedIds: number[] = [];
+  for (const cat of categories) {
+    updateMaps[cat.key].forEach((_name, id) => {
+      if (!matchedIds.has(id)) {
+        failedIds.push(id);
+      }
+    });
+  }
+
+  return {
+    code: 200,
+    msg: 'success',
+    updated_count: updatedCount,
+    failed_ids: failedIds
+  };
+}

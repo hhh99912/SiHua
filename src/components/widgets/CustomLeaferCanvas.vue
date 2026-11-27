@@ -21,19 +21,16 @@ const fillOpacity = computed(() => {
   if (style.value.bgOpacity !== undefined) return Math.max(0, Math.min(1, Number(style.value.bgOpacity)));
   return 1;
 });
-const opacity = computed(() => style.value.opacity !== undefined ? style.value.opacity : 1);
 const borderRadius = computed(() => style.value.borderRadius ?? 6);
 
-// Accurate background color with custom fillOpacity (0 to 1.0)
-const effectiveBgColor = computed(() => {
-  const f = fill.value;
-  if (!f || f === 'transparent' || f === 'none') return 'transparent';
-  const op = fillOpacity.value;
+const applyColorOpacity = (color: string, op: number): string => {
+  if (!color || color === 'transparent' || color === 'none') return 'transparent';
   if (op <= 0) return 'transparent';
-  if (op >= 1) return f;
-  if (f.startsWith('#')) {
-    let hex = f.slice(1);
-    if (hex.length === 3) hex = hex.split('').map(c => c + c).join('');
+  if (op >= 1) return color;
+  const c = color.trim();
+  if (c.startsWith('#')) {
+    let hex = c.slice(1);
+    if (hex.length === 3) hex = hex.split('').map(ch => ch + ch).join('');
     if (hex.length === 6) {
       const r = parseInt(hex.substring(0, 2), 16);
       const g = parseInt(hex.substring(2, 4), 16);
@@ -41,7 +38,16 @@ const effectiveBgColor = computed(() => {
       return `rgba(${r}, ${g}, ${b}, ${op.toFixed(2)})`;
     }
   }
-  return f;
+  const rgbMatch = c.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgbMatch) {
+    return `rgba(${rgbMatch[1]}, ${rgbMatch[2]}, ${rgbMatch[3]}, ${op.toFixed(2)})`;
+  }
+  return c;
+};
+
+// Accurate background color with custom fillOpacity (0 to 1.0)
+const effectiveBgColor = computed(() => {
+  return applyColorOpacity(fill.value, fillOpacity.value);
 });
 
 // Dash array mapping
@@ -115,9 +121,13 @@ const textBgColor = computed(() => {
 });
 
 const textBgOpacity = computed(() => {
-  if (style.value.fillOpacity !== undefined) return Number(style.value.fillOpacity);
-  if (style.value.bgOpacity !== undefined) return Number(style.value.bgOpacity);
+  if (style.value.fillOpacity !== undefined) return Math.max(0, Math.min(1, Number(style.value.fillOpacity)));
+  if (style.value.bgOpacity !== undefined) return Math.max(0, Math.min(1, Number(style.value.bgOpacity)));
   return 1;
+});
+
+const effectiveTextBgColor = computed(() => {
+  return applyColorOpacity(textBgColor.value, textBgOpacity.value);
 });
 
 const textLetterSpacing = computed(() => {
@@ -274,7 +284,6 @@ const cylPaths = computed(() => {
     class="w-full h-full relative select-none flex items-center justify-center pointer-events-none transform-gpu"
     :class="{ 'overflow-hidden': isTextType, 'overflow-visible': !isTextType }"
     :style="{ 
-      opacity,
       contain: isTextType ? 'layout style' : 'none'
     }"
   >
@@ -311,8 +320,7 @@ const cylPaths = computed(() => {
       v-else-if="isTextType"
       class="w-full h-full box-border flex select-none pointer-events-none"
       :style="{
-        backgroundColor: textBgColor,
-        opacity: textBgColor !== 'transparent' ? textBgOpacity : 1,
+        backgroundColor: effectiveTextBgColor,
         border: 'none',
         boxSizing: 'border-box',
         justifyContent: textJustifyContent,

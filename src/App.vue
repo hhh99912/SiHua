@@ -49,7 +49,8 @@ import {
   deleteScreenFromDisk, 
   getDiskStorageConfig,
   getIndexScreen,
-  setIndexScreen
+  setIndexScreen,
+  saveScreensToLocalCache
 } from './utils/screenFileService';
 import { fetchAllDatasetsFromDisk } from './utils/datasetFileService';
 import { 
@@ -57,12 +58,17 @@ import {
   invalidateAssociatedPointsCache, 
   globalUnconfirmedAlarmCount, 
   syncRealtimeAlarms,
+  SCADA_ALARM_BROADCAST_CHANNEL,
+  markExternalAlarmHeartbeat,
+  hasRecentExternalAlarmHeartbeat,
+  applyLocalSyncRealtimeAck,
   fetchScadaConfig,
   convertFacilitiesToDatasets,
-  scadaFacilities
+  scadaFacilities,
+  rawYcValues
 } from './utils/scadaClient';
 import { fetchBaseConfig, computeSafetyDays, scheduleMidnightTask, saveScreenOrder, applyScreenOrder } from './utils/cfgFileService';
-import { currentUser, canEditCanvas, isLoggedIn, logoutUser } from './utils/auth';
+import { currentUser, canEditCanvas, isLoggedIn, logoutUser, canAccessModule, applyExternalUserSync } from './utils/auth';
 import { 
   Sparkles, 
   Layers, 
@@ -134,6 +140,7 @@ const monitorScreen = ref<ScreenConfig>({
   updatedAt: new Date().toISOString()
 });
 const monitorComponents = ref<ScreenComponent[]>(JSON.parse(JSON.stringify(bootstrapData.initialScreen.components)));
+const monitorReloadKey = ref<number>(0);
 const isBootLoading = ref<boolean>(true);
 const datasets = ref<DatasetItem[]>([...INITIAL_DATASETS]);
 const selectedIds = ref<string[]>([]);
@@ -151,6 +158,7 @@ const snapToGrid = ref<boolean>(false);
 const orthogonalLock = ref<boolean>(false);
 const showRuler = ref<boolean>(false);
 const canvasEditorRef = ref<any>(null);
+const propertyInspectorRef = ref<any>(null);
 const showPropertyInspector = ref<boolean>(false);
 
 // Watch selectedIds: if selection is cleared, close property inspector.
@@ -178,10 +186,19 @@ const isDaemonBarOnly = computed(() => urlParams?.get('mode') === 'daemon-bar');
 const isStartMenuOnly = computed(() => urlParams?.get('mode') === 'start-menu');
 const isUserMenuOnly = computed(() => urlParams?.get('mode') === 'user-menu');
 
-const handleOpenLoginModal = () => {
+const LOGIN_NOTICE_STORAGE_KEY = 'scada_pending_login_notice';
+const pendingModuleAfterLogin = ref<string | null>(null);
+
+const handleOpenLoginModal = async (noticeMsg: string = '') => {
+  if (noticeMsg) {
+    loginNotice.value = noticeMsg;
+    try {
+      localStorage.setItem(LOGIN_NOTICE_STORAGE_KEY, noticeMsg);
+    } catch {}
+  }
   if (typeof window !== 'undefined' && (window as any).electronAPI?.sendUserAction) {
     try {
-      (window as any).electronAPI.sendUserAction('open:login');
+      await (window as any).electronAPI.sendUserAction('open:login');
     } catch {}
   }
   if (!isDaemonBarOnly.value && !isStartMenuOnly.value && !isUserMenuOnly.value) {
@@ -222,12 +239,7 @@ onMounted(() => {
   // 跨窗口同步登录用户信息
   if (typeof window !== 'undefined' && (window as any).electronAPI?.onUserUpdated) {
     (window as any).electronAPI.onUserUpdated((user: any) => {
-      if (user) {
-        currentUser.value = user;
-        try {
-          localStorage.setItem('scada_current_user', JSON.stringify(user));
-        } catch {}
-      }
+      applyExternalUserSync(user);
     });
   }
 
@@ -236,6 +248,13 @@ onMounted(() => {
     (window as any).electronAPI.onUserAction((action: string) => {
       if (action === 'open:login') {
         if (!isDaemonBarOnly.value && !isStartMenuOnly.value && !isUserMenuOnly.value) {
+          try {
+            const pendingNotice = localStorage.getItem(LOGIN_NOTICE_STORAGE_KEY);
+            if (pendingNotice) {
+              loginNotice.value = pendingNotice;
+              localStorage.removeItem(LOGIN_NOTICE_STORAGE_KEY);
+            }
+          } catch {}
           showLoginModal.value = true;
         }
       } else if (action === 'logout') {
@@ -282,7 +301,7 @@ const mdiWindows = ref<MdiWindowItem[]>([
     title: '图形编辑',
     subtitle: '',
     icon: PenTool,
-    isOpen: true,
+    isOpen: isLoggedIn.value,
     isMinimized: false,
     isMaximized: true,
     zIndex: 10,
@@ -312,10 +331,10 @@ const mdiWindows = ref<MdiWindowItem[]>([
     title: '全站告警',
     subtitle: '',
     icon: ShieldAlert,
-    isOpen: false,
+    isOpen: true,
     isMinimized: false,
     isMaximized: true,
-    zIndex: 35,
+    zIndex: 25,
     x: 0,
     y: 0,
     width: 1400,
@@ -409,6 +428,12 @@ const handleReorderScreens = async (newScreens: ScreenItem[]) => {
 };
 
 const openWindow = async (id: string) => {
+  if (!canAccessModule(id)) {
+    pendingModuleAfterLogin.value = id;
+    await handleOpenLoginModal(`当前未登录，仅支持监控预览与实时告警，请先登录后再打开${MODULE_TITLES[id] || '该模块'}！`);
+    return;
+  }
+
   // 1. 在 Electron 凝思系统模式下，由主进程开辟独立的操作系统原生窗口 (深瑞架构：各子模块独立线程/进程窗口，在凝思系统应用面板显示原生任务标签)
   if (typeof window !== 'undefined' && (window as any).electronAPI?.openModule) {
     try {
@@ -440,6 +465,17 @@ const handleStartMenuItemClick = async (id: string) => {
   const now = Date.now();
   if (now - lastStartMenuTriggerTime < 250) return;
   lastStartMenuTriggerTime = now;
+
+  if (!canAccessModule(id)) {
+    if (typeof window !== 'undefined' && (window as any).electronAPI?.closeStartMenu) {
+      try {
+        await (window as any).electronAPI.closeStartMenu();
+      } catch {}
+    }
+    pendingModuleAfterLogin.value = id;
+    await handleOpenLoginModal(`当前未登录，仅支持监控预览与实时告警，请先登录后再打开${MODULE_TITLES[id] || '该模块'}！`);
+    return;
+  }
 
   if (typeof window !== 'undefined' && (window as any).electronAPI?.openModule) {
     try {
@@ -909,11 +945,16 @@ const handleDeleteScreen = async (screenId: string) => {
 
 // Manual Save: Save ONLY the current active screen to graph/<name>.json
 const handleSaveCurrentScreenToDisk = async () => {
+  // 先确保右侧属性面板尚未点“保存修改”的草稿被提交合并到画布组件
+  try {
+    propertyInspectorRef.value?.commitIfDirty?.();
+  } catch {}
   syncActiveScreenToProject();
   const cur = screens.value.find(s => s.id === activeScreenId.value);
   if (!cur) return;
   cur.screen = JSON.parse(JSON.stringify(screen.value));
   cur.components = JSON.parse(JSON.stringify(components.value));
+  saveScreensToLocalCache(screens.value);
 
   isSavingDisk.value = true;
   try {
@@ -926,6 +967,7 @@ const handleSaveCurrentScreenToDisk = async () => {
       if (monitorActiveScreenId.value === cur.id) {
         monitorScreen.value = JSON.parse(JSON.stringify(cur.screen));
         monitorComponents.value = JSON.parse(JSON.stringify(cur.components));
+        monitorReloadKey.value++;
       }
       try {
         screensBroadcastChannel?.postMessage({
@@ -951,14 +993,36 @@ const handleMonitorSwitchScreen = (screenId: string) => {
   monitorActiveScreenId.value = screenId;
   monitorScreen.value = JSON.parse(JSON.stringify(target.screen));
   monitorComponents.value = JSON.parse(JSON.stringify(target.components));
+  monitorReloadKey.value++;
 };
 
-const handleReloadCurrentMonitorScreen = async () => {
+const reloadMonitorFromDiskInternal = async (explicitScreenId?: string, notify = false) => {
+  invalidateAssociatedPointsCache();
   try {
+    await Promise.all([
+      refreshCustomSymbolsFromDisk().catch(() => {}),
+      fetchAllDatasetsFromDisk()
+        .then((loadedDatasets) => {
+          if (loadedDatasets && loadedDatasets.length > 0) {
+            datasets.value = loadedDatasets;
+            syncDatasetFastIndex(loadedDatasets);
+          }
+        })
+        .catch(() => {})
+    ]);
+
     const res = await loadScreensFromDisk();
     if (res.success && res.screens && res.screens.length > 0) {
-      screens.value = res.screens;
-      diskFileCount.value = res.screens.length;
+      let nextScreens: ScreenItem[] = JSON.parse(JSON.stringify(res.screens));
+      try {
+        const cfg = await fetchBaseConfig();
+        if (cfg && Array.isArray(cfg.SCREEN_ORDER) && cfg.SCREEN_ORDER.length > 0) {
+          nextScreens = applyScreenOrder(nextScreens, cfg.SCREEN_ORDER);
+        }
+      } catch {}
+      screens.value = nextScreens;
+      saveScreensToLocalCache(nextScreens);
+      diskFileCount.value = nextScreens.length;
       if (res.indexScreen?.indexScreenId || res.indexScreen?.indexScreenName) {
         indexScreenId.value = res.indexScreen.indexScreenId || indexScreenId.value;
         indexScreenName.value = res.indexScreen.indexScreenName || indexScreenName.value;
@@ -967,14 +1031,21 @@ const handleReloadCurrentMonitorScreen = async () => {
   } catch (err) {
     console.warn('[SCADA] 重新加载画面失败:', err);
   }
-  const curId = monitorActiveScreenId.value || activeScreenId.value;
+  const curId = explicitScreenId || monitorActiveScreenId.value || activeScreenId.value;
   const target = screens.value.find(s => s.id === curId) || screens.value[0];
   if (target) {
     monitorActiveScreenId.value = target.id;
     monitorScreen.value = JSON.parse(JSON.stringify(target.screen));
     monitorComponents.value = JSON.parse(JSON.stringify(target.components));
-    showDiskNotification(`已重新加载大屏「${target.name}」`);
+    monitorReloadKey.value++;
+    if (notify) {
+      showDiskNotification(`已完全重新加载大屏「${target.name}」`);
+    }
   }
+};
+
+const handleReloadCurrentMonitorScreen = async () => {
+  await reloadMonitorFromDiskInternal(undefined, true);
 };
 
 // Set screen as main index screen for post-login display
@@ -1238,10 +1309,11 @@ const handleAddCustomSymbolToCanvas = (sym: CustomSymbolDef) => {
 };
 
 const handleUpdateComponent = (comp: ScreenComponent, record = false) => {
-  const target = components.value.find(c => c.id === comp.id);
-  if (target) {
-    Object.assign(target, comp);
-    components.value = [...components.value];
+  const idx = components.value.findIndex(c => c.id === comp.id);
+  if (idx !== -1) {
+    const nextList = [...components.value];
+    nextList[idx] = JSON.parse(JSON.stringify(comp));
+    components.value = nextList;
     if (record) recordHistory();
   }
 };
@@ -1249,14 +1321,11 @@ const handleUpdateComponent = (comp: ScreenComponent, record = false) => {
 const handleUpdateComponents = (updatedComps: ScreenComponent[], record = false) => {
   if (!Array.isArray(updatedComps) || updatedComps.length === 0) return;
   const map = new Map(updatedComps.map(c => [c.id, c]));
-  const currentList = components.value;
-  for (let i = 0; i < currentList.length; i++) {
-    const updated = map.get(currentList[i].id);
-    if (updated) {
-      Object.assign(currentList[i], updated);
-    }
-  }
-  components.value = [...components.value];
+  const nextList = components.value.map(item => {
+    const updated = map.get(item.id);
+    return updated ? JSON.parse(JSON.stringify(updated)) : item;
+  });
+  components.value = nextList;
   if (record) recordHistory();
 };
 
@@ -1267,6 +1336,7 @@ const drawingPreset = ref({
   stroke: '#00f2ff',
   fill: 'transparent',
   fillOpacity: 1,
+  opacity: 1,
   strokeWidth: 2,
   lineStyle: 'solid' as 'solid' | 'dashed' | 'dotted',
   fontSize: 14,
@@ -1284,7 +1354,6 @@ const handleUpdateDrawingStyle = (payload: { key: string; value: any }) => {
       const isTextOrTelemetry = comp.type === 'draw-text' || 
         comp.type === 'metric-header' || 
         comp.type === 'metric-float' || 
-        comp.type === 'metric-flipper' || 
         comp.type === 'metric-counter' || 
         comp.type === 'metric-digital' || 
         comp.type.includes('text') || 
@@ -1298,11 +1367,19 @@ const handleUpdateDrawingStyle = (payload: { key: string; value: any }) => {
           st.color = value;
         }
       } else if (key === 'fill') {
+        const prevFill = st.fill ?? st.bgColor;
         st.fill = value;
         st.bgColor = value;
+        if (value !== 'transparent' && value !== 'none' && (!prevFill || prevFill === 'transparent' || prevFill === 'none')) {
+          st.fillOpacity = drawingPreset.value.fillOpacity ?? 1;
+          st.bgOpacity = st.fillOpacity;
+        }
       } else if (key === 'fillOpacity') {
         st.fillOpacity = value;
         st.bgOpacity = value;
+      } else if (key === 'opacity') {
+        const clamped = Math.max(0, Math.min(1, Number(value)));
+        st.opacity = Number.isFinite(clamped) ? clamped : 1;
       } else if (key === 'strokeWidth') {
         st.strokeWidth = value;
         st.borderWidth = value;
@@ -1314,10 +1391,17 @@ const handleUpdateDrawingStyle = (payload: { key: string; value: any }) => {
       } else if (key === 'fontWeight') {
         st.fontWeight = value;
       }
-      return {
+      const nextComp: ScreenComponent = {
         ...comp,
         style: st
       };
+      if (key === 'fontSize' && nextComp.customProps && nextComp.customProps.fontSize !== undefined) {
+        nextComp.customProps = { ...nextComp.customProps, fontSize: value };
+      }
+      if (key === 'opacity' && nextComp.customProps && nextComp.customProps.opacity !== undefined) {
+        nextComp.customProps = { ...nextComp.customProps, opacity: st.opacity };
+      }
+      return nextComp;
     });
     handleUpdateComponents(updatedList, true);
   }
@@ -1960,14 +2044,23 @@ const handleDataAssociationSubmit = (payload: {
       targetVerificationType: 'yc',
       verificationTimeout: payload.verificationTimeout || 10
     };
+    comp.data.useStatic = false;
     if (payload.targetVerificationPointId) {
+      const fbYcId = Number(payload.targetVerificationPointId);
       const ycKey = `${deviceId}_YC_${payload.targetVerificationPointId}`;
-      comp.data.mapping.targetYcPointId = Number(payload.targetVerificationPointId);
+      comp.data.mapping.targetYcPointId = fbYcId;
       comp.data.mapping.valueKey = ycKey;
       comp.data.bindings = {
         ...comp.data.bindings,
         value: ycKey
       };
+      const initialVal = rawYcValues.has(fbYcId)
+        ? rawYcValues.get(fbYcId)
+        : resolveDataPointValue(datasets.value, datasetId, ycKey, 0);
+      comp.data.value = initialVal;
+      if (comp.customProps) {
+        comp.customProps.value = initialVal;
+      }
     }
   }
 
@@ -2095,6 +2188,7 @@ const selectedComponent = computed(() => {
 // Dynamic Dataset Simulation Loop & Jump Screen Event Listener
 let simulationTimer: any = null;
 let alarmSyncTimer: any = null;
+let daemonAlarmChannel: BroadcastChannel | null = null;
 
 // Tele-Control Execution (YK 遥控指令执行与遥信联动刷新)
 const handleExecuteControl = (deviceId: string, pointId: number | string, targetValue: number) => {
@@ -2186,10 +2280,27 @@ onMounted(async () => {
 
   if (isDaemonBarOnly.value) {
     isBootLoading.value = false;
-    // 总管底栏轻量 3 秒同步一次未确认告警数量 (仅更新数字，不存巨量数组)
-    syncRealtimeAlarms().catch(() => {});
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        daemonAlarmChannel = new BroadcastChannel(SCADA_ALARM_BROADCAST_CHANNEL);
+        daemonAlarmChannel.onmessage = (event) => {
+          const msg = event.data;
+          if (!msg) return;
+          if (msg.type === 'alarm-sync-state') {
+            markExternalAlarmHeartbeat(msg.unconfirmedCount, msg.latestSeqId);
+          } else if (msg.type === 'alarm-ack') {
+            applyLocalSyncRealtimeAck(Array.isArray(msg.seqIds) ? msg.seqIds : null);
+          }
+        };
+      } catch {}
+    }
+
+    // 总管底栏：优先接收监控运行/全站告警窗口的 BroadcastChannel 心跳，仅当无活跃轮询窗口时兜底拉取（且内部已改为增量游标）
+    syncRealtimeAlarms({ forceSnapshot: true }).catch(() => {});
     alarmSyncTimer = setInterval(() => {
-      syncRealtimeAlarms().catch(() => {});
+      if (!hasRecentExternalAlarmHeartbeat(8000)) {
+        syncRealtimeAlarms().catch(() => {});
+      }
     }, 3000);
 
     try {
@@ -2201,8 +2312,35 @@ onMounted(async () => {
     return;
   }
 
-  // 仅在真实主监控画面或全站告警模块中启动后台实时告警轮询服务 (单例模式)
-  startBackgroundAlarmPolling();
+  // 仅在真实主监控画面、全站告警独立窗口或 Web 单页工作台模式中启动后台实时告警轮询服务
+  const shouldPollAlarmsInThisWindow =
+    !standaloneModuleId.value ||
+    standaloneModuleId.value === 'alarm-window' ||
+    standaloneModuleId.value === 'monitor-screen';
+  if (shouldPollAlarmsInThisWindow) {
+    startBackgroundAlarmPolling();
+  }
+
+  // 轻量级独立分析/工具窗口（全站告警/历史曲线/历史告警/综合报表/系统健康）仅需测点配置树，无需加载全量大屏 JSON / 图元 / 实时数据集，大幅降低内存与 CPU 占用
+  const isLightweightStandalone =
+    standaloneModuleId.value === 'alarm-window' ||
+    standaloneModuleId.value === 'history-curve' ||
+    standaloneModuleId.value === 'history-alarm' ||
+    standaloneModuleId.value === 'report-window' ||
+    standaloneModuleId.value === 'health-monitor';
+
+  if (isLightweightStandalone) {
+    isBootLoading.value = false;
+    try {
+      await loadLocalScadaConfigFile();
+    } catch {}
+    if (!scadaFacilities.value || scadaFacilities.value.length === 0) {
+      try {
+        await fetchScadaConfig();
+      } catch {}
+    }
+    return;
+  }
 
   // 1. 启动时自动扫描并读取 graph 目录下的所有独立大屏 JSON 文件 (确保至少有一个合规文件)
   try {
@@ -2285,18 +2423,21 @@ onMounted(async () => {
   }
 
   // 每次程序启动时，自动调用发起一次获取配置请求，自动同步后台点表 (免去工程师手动点击获取配置)
-  try {
-    const cfgRes = await fetchScadaConfig();
-    if (cfgRes.success && cfgRes.data && cfgRes.data.length > 0) {
-      const syncedDatasets = convertFacilitiesToDatasets(scadaFacilities.value);
-      if (syncedDatasets && syncedDatasets.length > 0) {
-        datasets.value = syncedDatasets;
-        syncDatasetFastIndex(syncedDatasets);
-        console.log(`[SCADA] 启动已自动向后台接口同步测点配置点表: 共 ${cfgRes.data.length} 个厂站`);
+  // 注：实时数据独立子模块严格从静态 scada_config.json 读取点表配置，不在启动时重复拉取全量 /api/scada/config
+  if (standaloneModuleId.value !== 'realtime-data') {
+    try {
+      const cfgRes = await fetchScadaConfig();
+      if (cfgRes.success && cfgRes.data && cfgRes.data.length > 0) {
+        const syncedDatasets = convertFacilitiesToDatasets(scadaFacilities.value);
+        if (syncedDatasets && syncedDatasets.length > 0) {
+          datasets.value = syncedDatasets;
+          syncDatasetFastIndex(syncedDatasets);
+          console.log(`[SCADA] 启动已自动向后台接口同步测点配置点表: 共 ${cfgRes.data.length} 个厂站`);
+        }
       }
+    } catch (err) {
+      console.warn('[SCADA] 启动自动同步后台点表配置失败 (保持本地已加载点表):', err);
     }
-  } catch (err) {
-    console.warn('[SCADA] 启动自动同步后台点表配置失败 (保持本地已加载点表):', err);
   }
 
   recordHistory();
@@ -2325,25 +2466,11 @@ onMounted(async () => {
   window.addEventListener('datav:jump:screen', handleGlobalJumpEvent);
   window.addEventListener('scada:open:control', handleGlobalScadaControlEvent);
 
-  // 跨窗口/跨模块画面变更同步监听：图形编辑界面保存后，实时监控运行模块自动重载最新大屏
+  // 跨窗口/跨模块画面变更同步监听：图形编辑界面保存后，实时监控运行模块自动彻底重载最新大屏
   if (typeof window !== 'undefined' && (window as any).electronAPI?.onScreensUpdated) {
     cleanupScreensUpdated = (window as any).electronAPI.onScreensUpdated(async (info: any) => {
       console.log('[SCADA] 监听到全局大屏工程更新通知:', info);
-      try {
-        const res = await loadScreensFromDisk();
-        if (res.success && res.screens && res.screens.length > 0) {
-          screens.value = res.screens;
-          diskFileCount.value = res.screens.length;
-          const curId = monitorActiveScreenId.value || activeScreenId.value;
-          const matched = res.screens.find(s => s.id === curId) || res.screens[0];
-          if (matched) {
-            monitorScreen.value = JSON.parse(JSON.stringify(matched.screen));
-            monitorComponents.value = JSON.parse(JSON.stringify(matched.components));
-          }
-        }
-      } catch (err) {
-        console.warn('[SCADA] 同步更新大屏失败:', err);
-      }
+      await reloadMonitorFromDiskInternal(undefined, false);
     });
   }
 
@@ -2354,19 +2481,7 @@ onMounted(async () => {
       screensBroadcastChannel.onmessage = async (event) => {
         if (event.data?.type === 'screen-saved') {
           console.log('[SCADA Web] 收到 BroadcastChannel 画面保存通知:', event.data);
-          try {
-            const res = await loadScreensFromDisk();
-            if (res.success && res.screens && res.screens.length > 0) {
-              screens.value = res.screens;
-              diskFileCount.value = res.screens.length;
-              const curId = monitorActiveScreenId.value || activeScreenId.value;
-              const matched = res.screens.find(s => s.id === curId) || res.screens[0];
-              if (matched) {
-                monitorScreen.value = JSON.parse(JSON.stringify(matched.screen));
-                monitorComponents.value = JSON.parse(JSON.stringify(matched.components));
-              }
-            }
-          } catch {}
+          await reloadMonitorFromDiskInternal(undefined, false);
         }
       };
     } catch {}
@@ -2402,21 +2517,102 @@ const handleLoginSuccess = async () => {
   fitToScreen();
 };
 
-// 进入实时大屏监控：加载当前画面的已保存版本至监控窗口 (修改需保存后才在实时监控中体现)
+// 进入实时大屏监控：从磁盘完全加载当前画面的已保存版本至监控窗口 (修改需保存后才在实时监控中体现)
 const handleOpenPreview = async () => {
-  await reloadAndApplyScreenOrder();
-  const target = screens.value.find(s => s.id === activeScreenId.value) || screens.value[0];
-  if (target) {
-    monitorActiveScreenId.value = target.id;
-    monitorScreen.value = JSON.parse(JSON.stringify(target.screen));
-    monitorComponents.value = JSON.parse(JSON.stringify(target.components));
-  }
+  await reloadMonitorFromDiskInternal(activeScreenId.value, false);
   openWindow('monitor-screen');
   fitToScreen();
 };
 
 const handleLogout = () => {
   logoutUser();
+  pendingModuleAfterLogin.value = null;
+  mdiWindows.value.forEach((w) => {
+    if (!canAccessModule(w.id)) {
+      w.isOpen = false;
+      w.isMinimized = false;
+    }
+  });
+  showDatasetsModal.value = false;
+  showSymbolModal.value = false;
+  showSaveSymbolModal.value = false;
+  showPlatformModal.value = false;
+  showBatchPointModal.value = false;
+  showDataAssociationModal.value = false;
+  showBatchAssociationModal.value = false;
+  showControlModal.value = false;
+  showRegulationModal.value = false;
+  showDiskStorageModal.value = false;
+  showSystemHealthModal.value = false;
+
+  if (!canAccessModule(activeWindowId.value)) {
+    const mon = mdiWindows.value.find(w => w.id === 'monitor-screen');
+    if (mon) {
+      mon.isOpen = true;
+      mon.isMinimized = false;
+      focusWindow('monitor-screen');
+    }
+  }
+};
+
+const handleModalLoginSuccess = async () => {
+  showLoginModal.value = false;
+  loginNotice.value = '';
+  const pending = pendingModuleAfterLogin.value;
+  pendingModuleAfterLogin.value = null;
+  if (pending) {
+    await openWindow(pending);
+  }
+};
+
+const openHealthMonitor = async () => {
+  if (!canAccessModule('health-monitor')) {
+    pendingModuleAfterLogin.value = 'health-monitor';
+    await handleOpenLoginModal('当前未登录，仅支持监控预览与实时告警，请先登录后再打开系统健康！');
+    return;
+  }
+  showSystemHealthModal.value = true;
+};
+
+const closeStandaloneModule = async (moduleId: string) => {
+  if (typeof window !== 'undefined' && (window as any).electronAPI?.isElectron) {
+    try {
+      if ((window as any).electronAPI?.closeModule) {
+        await (window as any).electronAPI.closeModule(moduleId);
+        return;
+      }
+    } catch (err) {
+      console.warn(`[SCADA] 关闭独立模块 ${moduleId} 失败:`, err);
+    }
+    try {
+      await windowClose();
+      return;
+    } catch (err) {
+      console.warn(`[SCADA] 调用 windowClose 关闭模块 ${moduleId} 失败:`, err);
+    }
+  }
+  closeWindow(moduleId);
+};
+
+const handleExitMonitorToEditor = async () => {
+  if (!canAccessModule('graphic-editor')) {
+    pendingModuleAfterLogin.value = 'graphic-editor';
+    await handleOpenLoginModal('当前未登录，仅支持监控预览与实时告警，请先登录后再打开图形编辑模块！');
+    return;
+  }
+  if (typeof window !== 'undefined' && (window as any).electronAPI?.isElectron) {
+    try {
+      if ((window as any).electronAPI?.openModule) {
+        await (window as any).electronAPI.openModule('graphic-editor');
+      }
+    } catch (err) {
+      console.warn('[SCADA] 跳转图形编辑窗口失败:', err);
+    }
+    await closeStandaloneModule('monitor-screen');
+    return;
+  }
+  closeWindow('monitor-screen');
+  await openWindow('graphic-editor');
 };
 
 const handleExitApp = async () => {
@@ -2433,12 +2629,16 @@ const handleExitApp = async () => {
   } catch (err) {
     console.warn('[SCADA] 退出程序调用失败:', err);
   }
-  isLoggedIn.value = false;
+  logoutUser();
 };
 
 onBeforeUnmount(() => {
   if (simulationTimer) clearInterval(simulationTimer);
   if (alarmSyncTimer) clearInterval(alarmSyncTimer);
+  if (daemonAlarmChannel) {
+    daemonAlarmChannel.close();
+    daemonAlarmChannel = null;
+  }
   if (cleanupMidnightTask) cleanupMidnightTask();
   if (cleanupScreensUpdated) cleanupScreensUpdated();
   if (screensBroadcastChannel) screensBroadcastChannel.close();
@@ -2508,8 +2708,7 @@ onBeforeUnmount(() => {
   <!-- -2. 专用用户菜单弹出窗口模式 (深瑞架构：由 Electron 向上弹出的独立轻量级无边框窗口，位于右下角，保证最上层显示，直角设计杜绝黑角) -->
   <div v-else-if="isUserMenuOnly" class="h-screen w-screen bg-[#f2eee3] border-2 border-[#b8ad96] rounded-none shadow-2xl text-slate-800 flex flex-col justify-between overflow-hidden select-none p-0 box-border tracking-wide font-sans">
     <div class="px-3.5 py-2.5 bg-[#e5decb] border-b border-[#ded5bf] shrink-0">
-      <div class="font-bold text-[14.5px] text-slate-900">{{ currentUser.name }}</div>
-      <div class="text-[12px] text-slate-500 font-mono">{{ currentUser.role }}</div>
+      <div class="font-bold text-[14.5px] text-slate-900">{{ isLoggedIn ? currentUser.name : '未登录' }}</div>
     </div>
     <div class="py-1 flex-1 flex flex-col justify-center divide-y divide-[#ded5bf]">
       <button
@@ -2517,9 +2716,10 @@ onBeforeUnmount(() => {
         class="w-full px-3.5 py-2.5 text-left hover:bg-[#e4dcce] flex items-center gap-2.5 cursor-pointer text-slate-800 font-medium text-[14px]"
       >
         <User class="w-4.5 h-4.5 text-sky-600 stroke-[2]" />
-        <span>切换用户</span>
+        <span>{{ isLoggedIn ? '切换用户' : '用户登录' }}</span>
       </button>
       <button
+        v-if="isLoggedIn"
         @click="handleUserActionFromMenu('logout')"
         class="w-full px-3.5 py-2.5 text-left hover:bg-rose-50 text-rose-600 flex items-center gap-2.5 cursor-pointer font-medium text-[14px]"
       >
@@ -2539,7 +2739,7 @@ onBeforeUnmount(() => {
       @toggle:window="openWindow"
       @close:window="closeWindow"
       @logout="handleLogout"
-      @open:login="handleOpenLoginModal"
+      @open:login="handleOpenLoginModal('')"
       @open:health="openWindow('health-monitor')"
       @exit:app="handleExitApp"
     />
@@ -2547,9 +2747,18 @@ onBeforeUnmount(() => {
 
   <!-- 1. 独立子模块窗口模式 (深瑞架构：由 Electron 打开独立操作系统窗口时直接全屏渲染对应子模块，留出底栏 44px 空间，彻底防止画面列表被遮挡) -->
   <div v-else-if="standaloneModuleId" class="fixed top-0 left-0 right-0 bottom-11 overflow-hidden bg-[#edf0f5] text-slate-900 font-sans select-none">
+    <!-- 未登录时除监控预览与实时告警外均提示需登录 -->
+    <LoginModal
+      v-if="!canAccessModule(standaloneModuleId)"
+      :notice="`当前未登录，仅支持监控预览与实时告警，请先登录后再打开${MODULE_TITLES[standaloneModuleId] || '该模块'}！`"
+      @close="closeStandaloneModule(standaloneModuleId)"
+      @success="() => {}"
+      @logout="handleLogout"
+    />
+
     <!-- 监控运行 -->
     <PreviewScreen
-      v-if="standaloneModuleId === 'monitor-screen'"
+      v-else-if="standaloneModuleId === 'monitor-screen'"
       :screen="monitorScreen"
       :components="monitorComponents"
       :datasets="datasets"
@@ -2559,6 +2768,10 @@ onBeforeUnmount(() => {
       :indexScreenId="indexScreenId"
       :indexScreenName="indexScreenName"
       :isEmbedded="true"
+      :reloadKey="monitorReloadKey"
+      @close="closeStandaloneModule('monitor-screen')"
+      @exit:to-editor="handleExitMonitorToEditor"
+      @toggle:streaming="isStreaming = !isStreaming"
       @switch:screen="handleMonitorSwitchScreen"
       @reload:current-screen="handleReloadCurrentMonitorScreen"
       @logout="handleLogout"
@@ -2747,6 +2960,7 @@ onBeforeUnmount(() => {
         <!-- Right PropertyInspector -->
         <PropertyInspector
           v-if="showPropertyInspector && selectedIds.length > 0"
+          ref="propertyInspectorRef"
           :component="selectedComponent"
           :selectedComponents="selectedComponents"
           :screen="screen"
@@ -2754,11 +2968,17 @@ onBeforeUnmount(() => {
           :screens="screens"
           @close="showPropertyInspector = false"
           @update:component="c => handleUpdateComponent(c, true)"
-          @delete="handleDelete"
-          @duplicate="handleDuplicate"
-          @bring:front="handleBringToFront"
-          @send:back="handleSendToBack"
+          @update:components="cs => handleUpdateComponents(cs, true)"
+          @update:datasets="datasets = $event"
+          @update:screen="screen = $event; recordHistory();"
+          @align:component="handleAlignComponent"
+          @group="handleGroup"
+          @ungroup="handleUngroup"
+          @save:symbol="handleOpenSaveSymbolModal"
+          @delete="handleDeleteBatch"
+          @open:batch:points="showBatchPointModal = true"
           @open:data-association="handleOpenDataAssociation"
+          @open:control="(devId) => { controlInitialDeviceId = devId; showControlModal = true; }"
         />
       </div>
     </div>
@@ -2768,7 +2988,7 @@ onBeforeUnmount(() => {
       v-else-if="standaloneModuleId === 'alarm-window'"
       :visible="true"
       :isEmbedded="true"
-      @close="handleExitApp"
+      @close="closeStandaloneModule('alarm-window')"
     />
 
     <!-- 历史告警检索 -->
@@ -2776,7 +2996,7 @@ onBeforeUnmount(() => {
       v-else-if="standaloneModuleId === 'history-alarm'"
       :visible="true"
       :isEmbedded="true"
-      @close="handleExitApp"
+      @close="closeStandaloneModule('history-alarm')"
     />
 
     <!-- 历史曲线分析 -->
@@ -2784,7 +3004,7 @@ onBeforeUnmount(() => {
       v-else-if="standaloneModuleId === 'history-curve'"
       :visible="true"
       :isEmbedded="true"
-      @close="handleExitApp"
+      @close="closeStandaloneModule('history-curve')"
     />
 
     <!-- 综合运行报表 -->
@@ -2792,7 +3012,7 @@ onBeforeUnmount(() => {
       v-else-if="standaloneModuleId === 'report-window'"
       :visible="true"
       :isEmbedded="true"
-      @close="handleExitApp"
+      @close="closeStandaloneModule('report-window')"
     />
 
     <!-- 实时数据 (深瑞微机监控与实时库) -->
@@ -2800,24 +3020,18 @@ onBeforeUnmount(() => {
       v-else-if="standaloneModuleId === 'realtime-data'"
       :visible="true"
       :isEmbedded="true"
-      @close="handleExitApp"
+      @close="closeStandaloneModule('realtime-data')"
     />
 
     <!-- 系统健康与黑匣子 -->
     <SystemHealthModal
       v-else-if="standaloneModuleId === 'health-monitor'"
       :visible="true"
-      @close="handleExitApp"
+      @close="closeStandaloneModule('health-monitor')"
     />
   </div>
 
-  <!-- 1. GE-SCADA Industrial Login Interface (Startup view) -->
-  <ScadaPvLogin
-    v-else-if="!isLoggedIn"
-    @login:success="handleLoginSuccess"
-  />
-
-  <!-- 2. SCADA Master Studio Workspace (After login) - GE-SCADA 多组态 MDI 独立窗口系统 (护眼偏暖白底色) -->
+  <!-- 2. SCADA Master Studio Workspace - GE-SCADA 多组态 MDI 独立窗口系统 (护眼偏暖白底色，未登录默认可看监控预览和实时告警) -->
   <div v-else class="h-screen w-screen fixed inset-0 overflow-hidden bg-[#e5e7eb] text-slate-900 font-sans select-none">
     <!-- Desktop Area (from top to calc(100vh - 44px)) 护眼柔和暖白底色，杜绝刺眼纯白与冷黑大背景 -->
     <div class="fixed top-0 left-0 right-0 bottom-11 overflow-hidden bg-[#edf0f5]">
@@ -3035,6 +3249,7 @@ onBeforeUnmount(() => {
             <!-- Right PropertyInspector -->
             <PropertyInspector
               v-if="showPropertyInspector && selectedIds.length > 0"
+              ref="propertyInspectorRef"
               :component="selectedComponent"
               :selectedComponents="selectedComponents"
               :screen="screen"
@@ -3098,7 +3313,9 @@ onBeforeUnmount(() => {
             :indexScreenId="indexScreenId"
             :indexScreenName="indexScreenName"
             :isEmbedded="true"
+            :reloadKey="monitorReloadKey"
             @close="closeWindow('monitor-screen')"
+            @exit:to-editor="handleExitMonitorToEditor"
             @toggle:streaming="isStreaming = !isStreaming"
             @switch:screen="handleMonitorSwitchScreen"
             @reload:current-screen="handleReloadCurrentMonitorScreen"
@@ -3323,7 +3540,7 @@ onBeforeUnmount(() => {
       @logout="handleLogout"
       @switch:user="showLoginModal = true"
       @open:login="showLoginModal = true"
-      @open:health="showSystemHealthModal = true"
+      @open:health="openHealthMonitor"
       @exit:app="handleExitApp"
     />
   </div>
@@ -3431,8 +3648,8 @@ onBeforeUnmount(() => {
       <LoginModal
         v-if="showLoginModal"
         :notice="loginNotice"
-        @close="showLoginModal = false; loginNotice = '';"
-        @success="showLoginModal = false; loginNotice = '';"
+        @close="showLoginModal = false; loginNotice = ''; pendingModuleAfterLogin = null;"
+        @success="handleModalLoginSuccess"
         @logout="handleLogout"
       />
 

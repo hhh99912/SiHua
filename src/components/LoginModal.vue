@@ -3,13 +3,15 @@ import { ref, computed } from 'vue';
 import { 
   X, 
   User, 
-  Lock, 
+  Lock,
+  Eye,
+  EyeOff,
   ShieldCheck, 
   ShieldAlert, 
   ChevronDown,
   LogIn
 } from 'lucide-vue-next';
-import { currentUser, loginUser, PRESET_USERS } from '../utils/auth';
+import { currentUser, isLoggedIn, loginUser, logoutUser, PRESET_USERS } from '../utils/auth';
 
 interface Props {
   notice?: string;
@@ -28,19 +30,20 @@ const emit = defineEmits<{
 }>();
 
 const userList = computed(() => PRESET_USERS);
-const selectedUsername = ref(currentUser.value.username || PRESET_USERS[0].username);
-const password = ref('123456');
+const selectedUsername = ref(
+  isLoggedIn.value && currentUser.value.username
+    ? currentUser.value.username
+    : PRESET_USERS[0].username
+);
+const password = ref('');
+const showPassword = ref(false);
 const errorMessage = ref('');
 const isSubmitting = ref(false);
 
 const handleLogin = () => {
   errorMessage.value = '';
   if (!selectedUsername.value) {
-    errorMessage.value = '请选择用户角色';
-    return;
-  }
-  if (!password.value.trim()) {
-    errorMessage.value = '请输入登录密码';
+    errorMessage.value = '请选择用户';
     return;
   }
 
@@ -59,10 +62,16 @@ const handleLogin = () => {
     } else {
       errorMessage.value = res.message;
     }
-  }, 180);
+  }, 150);
 };
 
-const handleLogoutToLoginScreen = () => {
+const handleLogoutToGuest = () => {
+  logoutUser();
+  if (typeof window !== 'undefined' && (window as any).electronAPI?.userLoggedIn) {
+    try {
+      (window as any).electronAPI.userLoggedIn(currentUser.value);
+    } catch {}
+  }
   if (typeof window !== 'undefined' && (window as any).electronAPI?.sendUserAction) {
     try {
       (window as any).electronAPI.sendUserAction('logout');
@@ -101,7 +110,6 @@ const handleCloseModal = () => {
           </div>
           <div>
             <h2 class="text-base font-bold text-black tracking-wide">SCADA 用户身份认证</h2>
-            <p class="text-xs font-medium text-slate-700 mt-0.5">切换用户权限与操作身份</p>
           </div>
         </div>
 
@@ -122,11 +130,8 @@ const handleCloseModal = () => {
       <!-- Form Inputs -->
       <form @submit.prevent="handleLogin" class="p-6 space-y-4">
         <div>
-          <label class="block text-xs font-bold text-black mb-1.5 flex items-center justify-between">
-            <span class="text-sm font-bold text-black">选择用户角色</span>
-            <span class="text-xs font-mono font-medium text-slate-600 bg-[#dfd6bf] px-2 py-0.5 border border-[#cfc5b0]">
-              共 {{ userList.length }} 个预设身份
-            </span>
+          <label class="block text-sm font-bold text-black mb-1.5">
+            选择用户
           </label>
           <div class="relative">
             <User class="w-4 h-4 text-slate-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -140,7 +145,7 @@ const handleCloseModal = () => {
                 :value="u.username"
                 class="bg-white text-black py-1.5 font-medium"
               >
-                {{ u.name }} —— 【{{ u.roleName }}】
+                {{ u.name }}
               </option>
             </select>
             <ChevronDown class="w-4 h-4 text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -148,18 +153,27 @@ const handleCloseModal = () => {
         </div>
 
         <div>
-          <label class="block text-xs font-bold text-black mb-1.5 flex items-center justify-between">
-            <span class="text-sm font-bold text-black">登录密码</span>
-            <span class="text-xs font-medium text-slate-600 font-mono">初始密码: 123456</span>
+          <label class="block text-sm font-bold text-black mb-1.5">
+            登录密码
           </label>
           <div class="relative">
-            <Lock class="w-4 h-4 text-slate-600 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Lock class="w-4 h-4 text-slate-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               v-model="password"
-              type="password"
-              placeholder="请输入密码 (123456)"
-              class="w-full bg-white border border-[#b8ad96] pl-9 pr-4 py-2 text-sm font-medium text-black placeholder-slate-400 focus:border-sky-700 focus:outline-hidden font-mono"
+              :type="showPassword ? 'text' : 'password'"
+              placeholder="请输入密码"
+              autocomplete="off"
+              class="w-full bg-white border border-[#b8ad96] hover:border-sky-600 pl-9 pr-10 py-2.5 text-sm font-medium text-black focus:border-sky-700 focus:outline-hidden transition-colors"
             />
+            <button
+              type="button"
+              @click="showPassword = !showPassword"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-black p-1 cursor-pointer"
+              tabindex="-1"
+            >
+              <EyeOff v-if="showPassword" class="w-4 h-4" />
+              <Eye v-else class="w-4 h-4" />
+            </button>
           </div>
         </div>
 
@@ -173,15 +187,16 @@ const handleCloseModal = () => {
           class="w-full py-2.5 bg-sky-700 hover:bg-sky-800 border border-sky-950 text-white font-bold text-sm transition-all cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2 tracking-wide"
         >
           <LogIn class="w-4 h-4" />
-          <span>{{ isSubmitting ? '正在验证身份...' : '确认切换用户身份' }}</span>
+          <span>{{ isSubmitting ? '正在登录...' : (isLoggedIn ? '确认切换用户' : '登 录') }}</span>
         </button>
 
         <button
+          v-if="isLoggedIn"
           type="button"
-          @click="handleLogoutToLoginScreen"
+          @click="handleLogoutToGuest"
           class="w-full py-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-black text-xs font-medium transition-all cursor-pointer tracking-wide"
         >
-          注销当前账号 / 返回 SCADA 登录界面
+          注销登录
         </button>
       </form>
     </div>

@@ -39,6 +39,8 @@ interface Props {
   drawingPreset?: {
     stroke: string;
     fill: string;
+    fillOpacity?: number;
+    opacity?: number;
     strokeWidth: number;
     lineStyle: 'solid' | 'dashed' | 'dotted';
     fontSize: number;
@@ -57,6 +59,8 @@ const props = withDefaults(defineProps<Props>(), {
   drawingPreset: () => ({
     stroke: '#00f2ff',
     fill: 'transparent',
+    fillOpacity: 1,
+    opacity: 1,
     strokeWidth: 2,
     lineStyle: 'solid',
     fontSize: 14,
@@ -482,12 +486,24 @@ const placementPreviewComponent = computed<ScreenComponent | null>(() => {
     style: {
       ...JSON.parse(JSON.stringify(def.style || def.defaultStyle || { fill: '#00f2ff', fillOpacity: 0.15, stroke: '#00f2ff', strokeWidth: 2 })),
       ...(props.drawingPreset ? {
-        stroke: props.drawingPreset.stroke || '#00f2ff',
-        borderColor: props.drawingPreset.stroke || '#00f2ff',
-        ...(props.drawingPreset.fill !== undefined ? { fill: props.drawingPreset.fill, bgColor: props.drawingPreset.fill } : {}),
-        strokeWidth: props.drawingPreset.strokeWidth || 2,
-        borderWidth: props.drawingPreset.strokeWidth || 2,
-        lineStyle: props.drawingPreset.lineStyle || 'solid'
+        ...(def.type === 'metric-float' ? {
+          textColor: (def.defaultStyle?.textColor || def.style?.textColor || props.drawingPreset.stroke || '#00f2ff'),
+          fontSize: (props.drawingPreset.fontSize && props.drawingPreset.fontSize !== 14) ? props.drawingPreset.fontSize : (def.defaultStyle?.fontSize || 25),
+          fontWeight: props.drawingPreset.fontWeight || 'bold'
+        } : (def.type === 'metric-data-table' || def.type === 'metric-yx-board') ? {} : {
+          stroke: props.drawingPreset.stroke || '#00f2ff',
+          borderColor: props.drawingPreset.stroke || '#00f2ff',
+          ...(props.drawingPreset.fill !== undefined ? { fill: props.drawingPreset.fill, bgColor: props.drawingPreset.fill } : {}),
+          ...(props.drawingPreset.fillOpacity !== undefined ? { fillOpacity: props.drawingPreset.fillOpacity } : {}),
+          strokeWidth: props.drawingPreset.strokeWidth || 2,
+          borderWidth: props.drawingPreset.strokeWidth || 2,
+          lineStyle: props.drawingPreset.lineStyle || 'solid',
+          ...(def.type === 'draw-text' || def.type === 'ctrl-button' ? {
+            fontSize: props.drawingPreset.fontSize || 14,
+            fontWeight: props.drawingPreset.fontWeight || 'bold'
+          } : {})
+        }),
+        ...(props.drawingPreset.opacity !== undefined ? { opacity: props.drawingPreset.opacity } : {})
       } : {})
     },
     animation: def.animation ? JSON.parse(JSON.stringify(def.animation)) : (def.defaultAnimation ? JSON.parse(JSON.stringify(def.defaultAnimation)) : undefined),
@@ -877,7 +893,8 @@ const processMouseMove = (e: MouseEvent) => {
       }
     }
 
-    const isTelemetry = comp.type === 'metric-float' || comp.type === 'metric-flipper' || comp.type === 'metric-counter' || comp.type === 'metric-digital';
+    // 极简等宽遥测数值组件 (metric-float) 拖动改变组件框大小时，严禁自动改动字号，严格保持顶部/属性设定的字号
+    const isTelemetry = comp.type === 'metric-counter' || comp.type === 'metric-digital';
     const isTextWidget = comp.type === 'draw-text' || comp.category === 'text';
     const isButtonWidget = comp.type === 'ctrl-button' || comp.category === 'buttons';
     const isTextOrButton = isTextWidget || isButtonWidget || comp.type === 'metric-header' || isTelemetry;
@@ -1430,7 +1447,7 @@ const finishPlaceDrawing = () => {
   let w = Math.abs(currentX - startX);
   let h = Math.abs(currentY - startY);
 
-  const isTelemetry = def.type === 'metric-float' || def.type === 'metric-flipper' || def.type === 'metric-counter' || def.type === 'metric-digital';
+  const isTelemetry = def.type === 'metric-float' || def.type === 'metric-counter' || def.type === 'metric-digital';
   const is1to1 = def.type === 'draw-circle' || def.type === 'draw-square';
 
   // If user made a fast single click (distance < 12px), use component's default width and height
@@ -1451,6 +1468,8 @@ const finishPlaceDrawing = () => {
 
   const isCompositeOrCustom = 
     def.type === 'composite-symbol' || 
+    def.type === 'metric-data-table' || 
+    def.type === 'metric-yx-board' ||
     def.category === 'gb-standard' || 
     def.category === 'electrical' ||
     def.category === 'status' ||
@@ -1469,6 +1488,21 @@ const finishPlaceDrawing = () => {
       finalStyle.fill = 'transparent';
       finalStyle.bgColor = 'transparent';
     }
+    if (props.drawingPreset?.opacity !== undefined) {
+      finalStyle.opacity = props.drawingPreset.opacity;
+    }
+  } else if (def.type === 'metric-float') {
+    // 极简等宽遥测数值：保留无边框纯净样式，默认字号保持 25px（仅当顶部显式改过字号时继承）
+    if (props.drawingPreset) {
+      if (props.drawingPreset.fontSize && props.drawingPreset.fontSize !== 14) finalStyle.fontSize = props.drawingPreset.fontSize;
+      else finalStyle.fontSize = def.defaultStyle?.fontSize || 25;
+      if (props.drawingPreset.fontWeight) finalStyle.fontWeight = props.drawingPreset.fontWeight;
+      if (props.drawingPreset.opacity !== undefined) finalStyle.opacity = props.drawingPreset.opacity;
+      if (props.drawingPreset.fill && props.drawingPreset.fill !== 'transparent') {
+        finalStyle.fill = props.drawingPreset.fill;
+        finalStyle.bgColor = props.drawingPreset.fill;
+      }
+    }
   } else if (props.drawingPreset) {
     // 全局画笔预设继承 (仅适用于用户绘制单体基础几何图形：矩形、圆形等)
     if (props.drawingPreset.stroke) {
@@ -1481,6 +1515,12 @@ const finishPlaceDrawing = () => {
     } else if (props.drawingPreset.fill === 'transparent') {
       finalStyle.fill = 'transparent';
       finalStyle.bgColor = 'transparent';
+    }
+    if (props.drawingPreset.opacity !== undefined) {
+      finalStyle.opacity = props.drawingPreset.opacity;
+    }
+    if (props.drawingPreset.fillOpacity !== undefined) {
+      finalStyle.fillOpacity = props.drawingPreset.fillOpacity;
     }
     if (props.drawingPreset.strokeWidth) {
       finalStyle.strokeWidth = props.drawingPreset.strokeWidth;
@@ -1495,9 +1535,7 @@ const finishPlaceDrawing = () => {
     }
   }
 
-  if (isTelemetry) {
-    // 遥测组件矩形拉框自适应计算：无论是单点创建还是拉框创建很大矩形，
-    // 立即根据所绘边框高宽计算字号，使数字始终紧紧贴合抓手矩形边框，杜绝数字小小的挤在中间
+  if (def.type === 'metric-counter' || def.type === 'metric-digital') {
     const fitByH = Math.max(10, Math.floor(h * 0.88));
     const fitByW = Math.max(10, Math.floor((w - 2) / (4.5 * 0.58)));
     finalStyle.fontSize = Math.max(10, Math.min(300, Math.min(fitByH, fitByW)));
@@ -1650,7 +1688,7 @@ const handleStartResize = (e: MouseEvent, handle: string) => {
   if (!primarySelected.value || primarySelected.value.locked) return;
 
   const comp = primarySelected.value;
-  const isTelemetry = comp.type === 'metric-float' || comp.type === 'metric-flipper' || comp.type === 'metric-counter' || comp.type === 'metric-digital';
+  const isTelemetry = comp.type === 'metric-float' || comp.type === 'metric-counter' || comp.type === 'metric-digital';
   const ratio = isTelemetry ? 0.82 : 0.65;
   isResizing.value = true;
   hasMovedResize.value = false;
@@ -1816,6 +1854,26 @@ const handleDrop = (e: DragEvent) => {
       y = Math.round(y / gridSize.value) * gridSize.value;
     }
 
+    if (props.drawingPreset) {
+      const targetStyle = compDef.style || compDef.defaultStyle || {};
+      if (compDef.type === 'metric-float') {
+        if (props.drawingPreset.fontSize && props.drawingPreset.fontSize !== 14) {
+          targetStyle.fontSize = props.drawingPreset.fontSize;
+        } else {
+          targetStyle.fontSize = targetStyle.fontSize || 25;
+        }
+        if (props.drawingPreset.fontWeight) targetStyle.fontWeight = props.drawingPreset.fontWeight;
+      } else if (compDef.type === 'draw-text' || compDef.type === 'ctrl-button') {
+        if (props.drawingPreset.fontSize) targetStyle.fontSize = props.drawingPreset.fontSize;
+        if (props.drawingPreset.fontWeight) targetStyle.fontWeight = props.drawingPreset.fontWeight;
+      }
+      if (props.drawingPreset.opacity !== undefined && props.drawingPreset.opacity < 1) {
+        targetStyle.opacity = props.drawingPreset.opacity;
+      }
+      if (compDef.style) compDef.style = targetStyle;
+      else compDef.defaultStyle = targetStyle;
+    }
+
     emit('add:component:at', compDef, x, y);
   } catch (err) {
     console.error('Failed to drop component', err);
@@ -1945,15 +2003,10 @@ const getComponentScadaType = (comp: ScreenComponent): 'yc' | 'yx' | 'other' => 
   // Telemetry (遥测) types
   if (
     t === 'metric-float' ||
-    t === 'metric-flipper' ||
     t === 'metric-counter' ||
     t === 'metric-digital' ||
     t === 'ind-counter' ||
     t === 'ind-tank' ||
-    t === 'chart-line' ||
-    t === 'chart-bar' ||
-    t === 'chart-pie' ||
-    t === 'chart-gauge' ||
     cat === 'charts' ||
     t.startsWith('chart-')
   ) {
@@ -1982,7 +2035,7 @@ const getComponentScadaType = (comp: ScreenComponent): 'yc' | 'yx' | 'other' => 
     return 'yx';
   }
 
-  if (cat === 'metrics' && !['metric-clock', 'metric-time-banner', 'metric-clock-analog', 'metric-countdown'].includes(t)) {
+  if (cat === 'metrics' && !['metric-clock', 'metric-time-banner', 'metric-clock-analog'].includes(t)) {
     return 'yc';
   }
 
@@ -2407,9 +2460,9 @@ defineExpose({
         ref="canvasWrapperRef"
         class="absolute origin-top-left transition-none pointer-events-none w-0 h-0"
         :style="{
-          left: `${panOffset.x}px`,
-          top: `${panOffset.y}px`,
-          transform: `scale(${zoom})`
+          left: `${Math.round(panOffset.x)}px`,
+          top: `${Math.round(panOffset.y)}px`,
+          transform: Math.abs(zoom - 1) > 0.001 ? `scale(${zoom})` : undefined
         }"
       >
         <!-- Strict Mathematical Canvas Grid (严格一致的格点尺寸，与图元坐标空间 100% 同步缩放，彻底消除亚像素位移与伪歪斜) -->
@@ -2504,6 +2557,7 @@ defineExpose({
             :component="comp"
             :datasets="datasets"
             :preview-mode="false"
+            :canvas-scale="zoom"
           />
 
           <!-- Locked Indicator Badge -->
@@ -3196,14 +3250,10 @@ defineExpose({
     <!-- Right-Click Context Menu (凝思工控米白风格，纯黑清晰字体与天蓝高亮) -->
     <div
       v-if="contextMenu.visible"
-      class="fixed bg-[#f2eee3] border-2 border-[#8c826d] rounded-md shadow-[0_8px_30px_rgba(0,0,0,0.35)] p-1.5 z-50 w-72 max-h-[calc(100vh-20px)] overflow-y-auto text-xs font-sans divide-y divide-[#cfc5b0] text-black"
+      class="scada-context-menu fixed bg-[#f2eee3] border-2 border-[#8c826d] rounded-md shadow-[0_8px_30px_rgba(0,0,0,0.35)] p-1.5 z-50 w-72 max-h-[calc(100vh-20px)] overflow-y-auto text-[13px] divide-y divide-[#cfc5b0] text-black"
       :style="{
         left: `${Math.round(contextMenu.x)}px`,
-        top: `${Math.round(contextMenu.y)}px`,
-        WebkitFontSmoothing: 'antialiased',
-        MozOsxFontSmoothing: 'grayscale',
-        textRendering: 'geometricPrecision',
-        transform: 'translateZ(0)'
+        top: `${Math.round(contextMenu.y)}px`
       }"
       @click.stop
       @contextmenu.stop.prevent
@@ -3212,7 +3262,7 @@ defineExpose({
         <!-- 多选时仅提示数量，绝不显示具体组件名称 -->
         <div
           v-if="effectiveContextMenuIds.length > 1"
-          class="px-2.5 py-1 text-xs font-extrabold text-[#5c5446] flex items-center justify-between tracking-wide"
+          class="px-2.5 py-1 text-xs font-semibold text-[#5c5446] flex items-center justify-between"
         >
           <span>已选中 {{ effectiveContextMenuIds.length }} 个元件</span>
         </div>
@@ -3225,13 +3275,13 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-amber-900 hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Zap v-if="batchScadaType === 'yc'" class="w-4 h-4 text-amber-600 group-hover:text-white stroke-[2.2]" />
-              <Radio v-else class="w-4 h-4 text-purple-600 group-hover:text-white stroke-[2.2]" />
-              <span class="font-extrabold tracking-wide text-xs">
+              <Zap v-if="batchScadaType === 'yc'" class="w-4 h-4 text-amber-600 group-hover:text-white stroke-[2]" />
+              <Radio v-else class="w-4 h-4 text-purple-600 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">
                 {{ batchScadaType === 'yc' ? '批量关联遥测测点 (YC)' : '批量关联遥信测点 (YX)' }}
               </span>
             </div>
-            <span class="text-[11px] font-mono font-bold text-amber-800 group-hover:text-white">
+            <span class="text-xs font-normal text-amber-800 group-hover:text-white">
               {{ effectiveContextMenuComponents.length }} 个元件
             </span>
           </button>
@@ -3243,10 +3293,10 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Database class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-extrabold tracking-wide text-xs">关联测点数据</span>
+              <Database class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">关联测点数据</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">级联选择</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">级联选择</span>
           </button>
 
           <!-- View / Edit Properties Inspector (查看属性面板) -->
@@ -3255,10 +3305,10 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Sliders class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-extrabold tracking-wide text-xs">查看属性面板</span>
+              <Sliders class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">查看属性面板</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">打开</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">打开</span>
           </button>
 
           <!-- Copy (Ctrl+C) -->
@@ -3267,10 +3317,10 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Copy class="w-4 h-4 text-slate-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">复制</span>
+              <Copy class="w-4 h-4 text-slate-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">复制</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+C</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+C</span>
           </button>
 
           <!-- Cut (Ctrl+X) -->
@@ -3279,10 +3329,10 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Scissors class="w-4 h-4 text-slate-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">剪切</span>
+              <Scissors class="w-4 h-4 text-slate-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">剪切</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+X</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+X</span>
           </button>
 
           <!-- Paste (Ctrl+V) -->
@@ -3292,10 +3342,10 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Clipboard class="w-4 h-4 text-emerald-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">粘贴到此处</span>
+              <Clipboard class="w-4 h-4 text-emerald-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">粘贴到此处</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+V</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+V</span>
           </button>
 
           <!-- Duplicate (Ctrl+D) -->
@@ -3304,10 +3354,10 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Copy class="w-4 h-4 text-slate-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">创建副本</span>
+              <Copy class="w-4 h-4 text-slate-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">创建副本</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+D</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+D</span>
           </button>
         </div>
 
@@ -3336,10 +3386,10 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-amber-900 hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Radio class="w-4 h-4 text-amber-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-extrabold tracking-wide text-xs">执行遥控遥调 (YK/YT)</span>
+              <Radio class="w-4 h-4 text-amber-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">执行遥控遥调 (YK/YT)</span>
             </div>
-            <span class="text-[11px] text-amber-800 group-hover:text-white font-mono font-bold">SCADA控制</span>
+            <span class="text-xs text-amber-800 group-hover:text-white font-normal">SCADA控制</span>
           </button>
 
           <!-- Group components (Ctrl+G) -->
@@ -3349,10 +3399,10 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <BookmarkPlus class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">组合为群组</span>
+              <BookmarkPlus class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">组合为群组</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+G</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+G</span>
           </button>
 
           <!-- Ungroup component (Ctrl+U) -->
@@ -3362,18 +3412,18 @@ defineExpose({
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Scissors class="w-4 h-4 text-amber-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">取消组合为散装图元</span>
+              <Scissors class="w-4 h-4 text-amber-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">取消组合为散装图元</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+U</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+U</span>
           </button>
 
           <button
             @click="emit('save:symbol', effectiveContextMenuComponents); closeContextMenu();"
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
           >
-            <BookmarkPlus class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2.2]" />
-            <span class="font-bold tracking-wide text-xs">封装为自定义图元</span>
+            <BookmarkPlus class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2]" />
+            <span class="font-medium text-[13px]">封装为自定义图元</span>
           </button>
 
           <!-- Lock / Unlock component (锁定/解锁图元) -->
@@ -3381,77 +3431,77 @@ defineExpose({
             @click="handleToggleLockContext"
             class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
           >
-            <Lock class="w-4 h-4 text-slate-700 group-hover:text-white stroke-[2.2]" />
-            <span class="font-bold tracking-wide text-xs">{{ isAnyEffectiveLocked ? '解锁图元' : '锁定图元' }}</span>
+            <Lock class="w-4 h-4 text-slate-700 group-hover:text-white stroke-[2]" />
+            <span class="font-medium text-[13px]">{{ isAnyEffectiveLocked ? '解锁图元' : '锁定图元' }}</span>
           </button>
         </div>
 
         <!-- Layer Ordering -->
         <div class="py-1 space-y-0.5">
-          <div class="px-2 py-0.5 text-[11px] text-[#5c5446] font-extrabold uppercase tracking-wider">图层层级</div>
+          <div class="px-2 py-0.5 text-[11px] text-[#5c5446] font-semibold">图层层级</div>
           <button
             @click="emit('bring:front', effectiveContextMenuIds); closeContextMenu();"
             class="w-full text-left px-2.5 py-1 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <ArrowUpToLine class="w-3.5 h-3.5 text-slate-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">置于顶层</span>
+              <ArrowUpToLine class="w-3.5 h-3.5 text-slate-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">置于顶层</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+Shift+]</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+Shift+]</span>
           </button>
           <button
             @click="emit('move:up', effectiveContextMenuIds); closeContextMenu();"
             class="w-full text-left px-2.5 py-1 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <ChevronUp class="w-3.5 h-3.5 text-slate-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">上移一层</span>
+              <ChevronUp class="w-3.5 h-3.5 text-slate-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">上移一层</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+]</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+]</span>
           </button>
           <button
             @click="emit('move:down', effectiveContextMenuIds); closeContextMenu();"
             class="w-full text-left px-2.5 py-1 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <ChevronDown class="w-3.5 h-3.5 text-slate-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">下移一层</span>
+              <ChevronDown class="w-3.5 h-3.5 text-slate-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">下移一层</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+[</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+[</span>
           </button>
           <button
             @click="emit('send:back', effectiveContextMenuIds); closeContextMenu();"
             class="w-full text-left px-2.5 py-1 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <ArrowDownToLine class="w-3.5 h-3.5 text-slate-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">置于底层</span>
+              <ArrowDownToLine class="w-3.5 h-3.5 text-slate-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">置于底层</span>
             </div>
-            <span class="text-[11px] text-[#706857] group-hover:text-white font-mono font-bold">Ctrl+Shift+[</span>
+            <span class="text-xs text-[#706857] group-hover:text-white font-normal">Ctrl+Shift+[</span>
           </button>
         </div>
 
         <!-- Multi-Item Alignment & Equal Size Options -->
         <template v-if="effectiveContextMenuIds.length > 1">
           <div class="py-1">
-            <div class="px-2 py-0.5 text-[11px] text-[#5c5446] font-extrabold tracking-wider">尺寸统一 (等大小)</div>
+            <div class="px-2 py-0.5 text-[11px] text-[#5c5446] font-semibold">尺寸统一 (等大小)</div>
             <div class="grid grid-cols-3 gap-1 px-1 py-1">
-              <button @click="emit('align', 'equal-width'); closeContextMenu();" class="py-1 px-1.5 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-bold cursor-pointer transition-colors" title="所有选中元件统一为相同宽度 (以主选为主)">等宽</button>
-              <button @click="emit('align', 'equal-height'); closeContextMenu();" class="py-1 px-1.5 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-bold cursor-pointer transition-colors" title="所有选中元件统一为相同高度 (以主选为主)">等高</button>
-              <button @click="emit('align', 'equal-size'); closeContextMenu();" class="py-1 px-1.5 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-bold cursor-pointer transition-colors" title="所有选中元件统一为相同宽高 (完全等大小)">等大小</button>
+              <button @click="emit('align', 'equal-width'); closeContextMenu();" class="py-1 px-1.5 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="所有选中元件统一为相同宽度 (以主选为主)">等宽</button>
+              <button @click="emit('align', 'equal-height'); closeContextMenu();" class="py-1 px-1.5 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="所有选中元件统一为相同高度 (以主选为主)">等高</button>
+              <button @click="emit('align', 'equal-size'); closeContextMenu();" class="py-1 px-1.5 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="所有选中元件统一为相同宽高 (完全等大小)">等大小</button>
             </div>
 
-            <div class="px-2 py-0.5 text-[11px] text-[#5c5446] font-extrabold mt-0.5 tracking-wider">对齐与等间距分布</div>
+            <div class="px-2 py-0.5 text-[11px] text-[#5c5446] font-semibold mt-0.5">对齐与等间距分布</div>
             <div class="grid grid-cols-4 gap-1 px-1 py-1">
-              <button @click="emit('align', 'left'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-[11px] font-bold cursor-pointer transition-colors" title="左对齐">左对齐</button>
-              <button @click="emit('align', 'center'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-[11px] font-bold cursor-pointer transition-colors" title="水平居中">居中</button>
-              <button @click="emit('align', 'right'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-[11px] font-bold cursor-pointer transition-colors" title="右对齐">右对齐</button>
-              <button @click="emit('align', 'distribute-h'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-[11px] font-bold cursor-pointer transition-colors" title="水平等间距分布">水平均布</button>
+              <button @click="emit('align', 'left'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="左对齐">左对齐</button>
+              <button @click="emit('align', 'center'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="水平居中">居中</button>
+              <button @click="emit('align', 'right'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="右对齐">右对齐</button>
+              <button @click="emit('align', 'distribute-h'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="水平等间距分布">水平均布</button>
 
-              <button @click="emit('align', 'top'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-[11px] font-bold cursor-pointer transition-colors" title="顶对齐">顶对齐</button>
-              <button @click="emit('align', 'middle'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-[11px] font-bold cursor-pointer transition-colors" title="垂直居中">垂直居中</button>
-              <button @click="emit('align', 'bottom'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-[11px] font-bold cursor-pointer transition-colors" title="底对齐">底对齐</button>
-              <button @click="emit('align', 'distribute-v'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-[11px] font-bold cursor-pointer transition-colors" title="垂直等间距分布">垂直均布</button>
+              <button @click="emit('align', 'top'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="顶对齐">顶对齐</button>
+              <button @click="emit('align', 'middle'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="垂直居中">垂直居中</button>
+              <button @click="emit('align', 'bottom'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="底对齐">底对齐</button>
+              <button @click="emit('align', 'distribute-v'); closeContextMenu();" class="py-1 px-1 rounded bg-[#ebe4d4] hover:bg-sky-700 border border-[#b8ad96] text-black hover:text-white text-center text-xs font-medium cursor-pointer transition-colors" title="垂直等间距分布">垂直均布</button>
             </div>
           </div>
         </template>
@@ -3459,57 +3509,57 @@ defineExpose({
         <div class="py-1">
           <button
             @click="emit('delete', effectiveContextMenuIds); closeContextMenu();"
-            class="w-full text-left px-2.5 py-1.5 rounded text-rose-800 hover:bg-rose-700 hover:text-white cursor-pointer flex items-center justify-between font-bold group transition-colors"
+            class="w-full text-left px-2.5 py-1.5 rounded text-rose-800 hover:bg-rose-700 hover:text-white cursor-pointer flex items-center justify-between font-medium group transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Trash2 class="w-4 h-4 text-rose-700 group-hover:text-white stroke-[2.2]" />
-              <span class="tracking-wide text-xs">删除选中元件</span>
+              <Trash2 class="w-4 h-4 text-rose-700 group-hover:text-white stroke-[2]" />
+              <span class="text-[13px]">删除选中元件</span>
             </div>
-            <span class="text-[11px] font-mono font-bold text-rose-700 group-hover:text-white">Del</span>
+            <span class="text-xs font-normal text-rose-700 group-hover:text-white">Del</span>
           </button>
         </div>
       </template>
       <template v-else>
         <!-- Canvas Blank Area Context Menu -->
-        <div class="px-2.5 py-1 text-xs font-extrabold text-[#5c5446] uppercase tracking-wider">
+        <div class="px-2.5 py-1 text-xs font-semibold text-[#5c5446]">
           画布全局操作
         </div>
         <div class="py-1 space-y-0.5">
           <button
             v-if="canPaste"
             @click="emit('paste', { x: contextMenu.canvasX, y: contextMenu.canvasY }); closeContextMenu();"
-            class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group font-bold transition-colors"
+            class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group font-medium transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Clipboard class="w-4 h-4 text-emerald-700 group-hover:text-white stroke-[2.2]" />
-              <span class="tracking-wide text-xs">粘贴图元到此处</span>
+              <Clipboard class="w-4 h-4 text-emerald-700 group-hover:text-white stroke-[2]" />
+              <span class="text-[13px]">粘贴图元到此处</span>
             </div>
-            <span class="text-[11px] font-mono font-bold text-[#706857] group-hover:text-white">Ctrl+V</span>
+            <span class="text-xs font-normal text-[#706857] group-hover:text-white">Ctrl+V</span>
           </button>
           
           <button
             v-if="components.length > 0"
             @click="emit('select', components.map(c => c.id)); closeContextMenu();"
-            class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group font-bold transition-colors"
+            class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group font-medium transition-colors"
           >
             <div class="flex items-center gap-2">
-              <CheckSquare class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2.2]" />
-              <span class="tracking-wide text-xs">全选画布图元</span>
+              <CheckSquare class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2]" />
+              <span class="text-[13px]">全选画布图元</span>
             </div>
-            <span class="text-[11px] font-mono font-bold text-[#706857] group-hover:text-white">Ctrl+A</span>
+            <span class="text-xs font-normal text-[#706857] group-hover:text-white">Ctrl+A</span>
           </button>
 
           <button
             @click="handleAlignToOrigin(); closeContextMenu();"
-            class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group font-bold transition-colors"
+            class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center justify-between group font-medium transition-colors"
           >
             <div class="flex items-center gap-2">
-              <Crosshair class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2.2]" />
-              <span class="tracking-wide text-xs">一键定位原点 (0, 0)</span>
+              <Crosshair class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2]" />
+              <span class="text-[13px]">一键定位原点 (0, 0)</span>
             </div>
           </button>
 
-          <div class="px-2.5 py-1.5 text-[11px] text-[#706857] font-medium leading-relaxed">
+          <div class="px-2.5 py-1.5 text-xs text-[#706857] font-normal leading-relaxed">
             按住 Ctrl 或 空格 键拖拽平移无限画布，按住 Ctrl + 滚轮缩放
           </div>
         </div>

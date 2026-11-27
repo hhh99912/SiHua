@@ -5,11 +5,15 @@ import {
   Download,
   RotateCcw,
   AlertTriangle,
-  X
+  X,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight
 } from 'lucide-vue-next';
 import {
   scadaFacilities,
-  fetchScadaConfig,
+  loadLocalScadaConfigFile,
   fetchScadaRealtime,
   rawYcValues,
   rawYxValues,
@@ -17,14 +21,11 @@ import {
   rawYcQuality,
   rawYxQuality,
   rawDdQuality,
+  cachedRealtimeYx,
+  isBadCommQuality,
   YX_STATUS_DICT,
   YC_STATUS_DICT,
-  ScadaFacilityNode,
-  ScadaBayNode,
-  ScadaDeviceNode,
-  ScadaYcItem,
-  ScadaYxItem,
-  ScadaDdItem
+  ScadaFacilityNode
 } from '../utils/scadaClient';
 
 interface Props {
@@ -42,7 +43,7 @@ const emit = defineEmits<{
 }>();
 
 // ============================================================================
-// 1. 数据结构定义与实时点表项规约 (仅保留实际测量值、状态字、全表序号、品质)
+// 1. 数据结构定义与实时点表项规约
 // ============================================================================
 export interface RealtimeTablePointItem {
   id: number;
@@ -65,11 +66,8 @@ export interface RealtimeTablePointItem {
 
 // 统一深瑞 SCADA 米白主题色阶定义
 const themeBg = 'bg-[#f4efe4]';
-const themePanelBg = 'bg-[#ebe4d4]';
-const themeHeaderBg = 'bg-[#dfd7c5]';
-const themeBorder = 'border-[#c8c0ae]';
 
-// 测点类型过滤 Tab: 默认遥测 (YC)，按用户要求不提供全部点表
+// 测点类型过滤 Tab: 默认遥测 (YC)
 const activeCategoryTab = ref<'yc' | 'yx' | 'dd'>('yc');
 
 // 级联筛选与关键词搜索
@@ -79,12 +77,18 @@ const selectedDevName = ref<string>('all');
 const baySearchText = ref<string>('');
 const signalSearchText = ref<string>('');
 
-// 自动刷新与刷新频率 (固定 1.0 秒实时轮询，最小化不降频)
+// 前端分页参数
+const pageSize = ref<number>(50);
+const currentPage = ref<number>(1);
+const pageJumpInput = ref<string>('1');
+const realtimeRenderVersion = ref<number>(0);
+
+// 自动刷新与刷新频率 (固定 1.0 秒仅轮询当前页测点)
 const isAutoRefreshEnabled = ref<boolean>(true);
 const isRefreshing = ref<boolean>(false);
-const lastUpdatedTime = ref<string>('');
+const isReloadingConfig = ref<boolean>(false);
 
-// 表格列宽配置与鼠标拖动调整大小 (仅保留保留列)
+// 表格列宽配置与鼠标拖动调整大小
 interface ColWidthMap {
   index: number;
   facName: number;
@@ -146,126 +150,126 @@ const onColResizeEnd = () => {
 };
 
 // ============================================================================
-// 2. 严格从 HTTP 接口 (/api/scada/config) 获取真实全量静态点表，绝不虚造
+// 2. 与数据集中心共享同一静态 JSON 配置 (scadaFacilities / data/scada_config.json)
 // ============================================================================
 const allPointList = shallowRef<RealtimeTablePointItem[]>([]);
+const pointIndexMap = new Map<string, RealtimeTablePointItem>();
 
-const reloadStaticPoints = async () => {
-  try {
-    const res = await fetch('/api/scada/config?pretty=1', {
-      headers: { 'Accept': 'application/json', 'Cache-Control': 'no-cache' }
-    });
-    if (!res.ok) {
-      console.warn('获取 /api/scada/config 失败:', res.status);
-      return;
-    }
-    const json = await res.json();
-    const facs = json.facilities || (Array.isArray(json) ? json : []);
-    const list: RealtimeTablePointItem[] = [];
+const buildStaticPointsFromFacilities = (facs: ScadaFacilityNode[]) => {
+  const list: RealtimeTablePointItem[] = [];
+  pointIndexMap.clear();
 
-    facs.forEach((fac: any) => {
-      const fId = fac.id || fac.fac_id;
-      const fName = fac.name || fac.fac_name || '变电站';
+  (facs || []).forEach((fac: any) => {
+    const fId = fac.fac_id ?? fac.id ?? '';
+    const fName = fac.fac_name || fac.name || '变电站';
 
-      (fac.bays || []).forEach((bay: any) => {
-        const bId = bay.id || bay.bay_id;
-        const bName = bay.name || bay.bay_name || '主接线间隔';
+    (fac.bays || []).forEach((bay: any) => {
+      const bId = bay.bay_id ?? bay.id ?? '';
+      const bName = bay.bay_name || bay.name || '主接线间隔';
 
-        const devices = bay.devices || bay.cb_devices || [];
-        devices.forEach((dev: any) => {
-          const dId = dev.id || dev.dev_id;
-          const dName = dev.name || dev.dev_name || '智能装置';
-          const dAlias = dev.alias || dev.dev_alias || dev.name || 'IED';
+      const devices = bay.devices || bay.cb_devices || [];
+      devices.forEach((dev: any) => {
+        const dId = dev.dev_id ?? dev.id ?? '';
+        const dName = dev.dev_name || dev.name || '智能装置';
+        const dAlias = dev.alias || dev.dev_alias || dName || 'IED';
 
-          // 1. 遥测 (YC)
-          const ycPoints = dev.yc_points || dev.yc_list || [];
-          ycPoints.forEach((yc: any) => {
-            const rawVal = yc.val ?? yc.value ?? 0;
-            const status = yc.status ?? 0;
-            const quality = yc.q ?? 0;
-            list.push({
-              id: yc.id,
-              category: 'yc',
-              categoryName: '遥测',
-              facId: fId,
-              facName: fName,
-              bayId: bId,
-              bayName: bName,
-              devId: dId,
-              devName: dName,
-              devAlias: dAlias,
-              pointName: yc.name || `遥测测点 ${yc.id}`,
-              pointAlias: yc.alias || '',
-              val: rawVal,
-              status: status,
-              statusName: YC_STATUS_DICT[status] || yc.status_name || '正常',
-              quality: quality
-            });
-          });
+        // 1. 遥测 (YC)
+        const ycPoints = dev.yc_list || dev.yc_points || [];
+        ycPoints.forEach((yc: any) => {
+          const ptId = Number(yc.id);
+          const rawVal = rawYcValues.has(ptId) ? rawYcValues.get(ptId)! : Number(yc.val ?? yc.value ?? 0);
+          const status = rawYcQuality.has(ptId) ? rawYcQuality.get(ptId)! : Number(yc.status ?? 0);
+          const quality = isBadCommQuality(status) ? status : Number(yc.q ?? 0);
+          const item: RealtimeTablePointItem = {
+            id: ptId,
+            category: 'yc',
+            categoryName: '遥测',
+            facId: fId,
+            facName: fName,
+            bayId: bId,
+            bayName: bName,
+            devId: dId,
+            devName: dName,
+            devAlias: dAlias,
+            pointName: yc.name || `遥测测点 ${ptId}`,
+            pointAlias: yc.alias || '',
+            val: rawVal,
+            status,
+            statusName: YC_STATUS_DICT[status] || yc.status_name || '正常',
+            quality
+          };
+          list.push(item);
+          pointIndexMap.set(`yc:${ptId}`, item);
+        });
 
-          // 2. 遥信 (YX)
-          const yxPoints = dev.yx_points || dev.yx_list || [];
-          yxPoints.forEach((yx: any) => {
-            const rawVal = yx.value ?? yx.val ?? 0;
-            const status = yx.status ?? 0;
-            const quality = yx.q ?? 0;
-            list.push({
-              id: yx.id,
-              category: 'yx',
-              categoryName: '遥信',
-              facId: fId,
-              facName: fName,
-              bayId: bId,
-              bayName: bName,
-              devId: dId,
-              devName: dName,
-              devAlias: dAlias,
-              pointName: yx.name || `遥信测点 ${yx.id}`,
-              pointAlias: yx.alias || '',
-              val: rawVal,
-              status: status,
-              statusName: YX_STATUS_DICT[status] || yx.status_name || (rawVal === 1 ? '合闸(1)' : '分闸(0)'),
-              quality: quality
-            });
-          });
+        // 2. 遥信 (YX) - 实际测量值仅保留 0/1，不翻译分合闸
+        const yxPoints = dev.yx_list || dev.yx_points || [];
+        yxPoints.forEach((yx: any) => {
+          const ptId = Number(yx.id);
+          const rawVal = rawYxValues.has(ptId) ? rawYxValues.get(ptId)! : Number(yx.val ?? yx.value ?? 0);
+          const status = rawYxQuality.has(ptId) ? rawYxQuality.get(ptId)! : Number(yx.status ?? 0);
+          const cachedYx = cachedRealtimeYx.get(ptId);
+          const quality = cachedYx?.q !== undefined ? Number(cachedYx.q) : Number(yx.q ?? (isBadCommQuality(status) ? status : 0));
+          const item: RealtimeTablePointItem = {
+            id: ptId,
+            category: 'yx',
+            categoryName: '遥信',
+            facId: fId,
+            facName: fName,
+            bayId: bId,
+            bayName: bName,
+            devId: dId,
+            devName: dName,
+            devAlias: dAlias,
+            pointName: yx.name || `遥信测点 ${ptId}`,
+            pointAlias: yx.alias || '',
+            val: rawVal,
+            status,
+            statusName: YX_STATUS_DICT[status] || yx.status_name || (status === 0 ? '正常' : `状态(${status})`),
+            quality
+          };
+          list.push(item);
+          pointIndexMap.set(`yx:${ptId}`, item);
+        });
 
-          // 3. 电度 (DD)
-          const ddPoints = dev.dd_points || dev.dd_list || [];
-          ddPoints.forEach((dd: any) => {
-            const rawVal = dd.value ?? dd.val ?? 0;
-            const status = dd.status ?? 0;
-            const quality = dd.q ?? 0;
-            list.push({
-              id: dd.id,
-              category: 'dd',
-              categoryName: '电度',
-              facId: fId,
-              facName: fName,
-              bayId: bId,
-              bayName: bName,
-              devId: dId,
-              devName: dName,
-              devAlias: dAlias,
-              pointName: dd.name || `电度计量 ${dd.id}`,
-              pointAlias: dd.alias || '',
-              val: rawVal,
-              status: status,
-              statusName: dd.status_name || (status === 0 ? '正常' : '异常'),
-              quality: quality
-            });
-          });
+        // 3. 电度 (DD)
+        const ddPoints = dev.dd_list || dev.dd_points || [];
+        ddPoints.forEach((dd: any) => {
+          const ptId = Number(dd.id);
+          const rawVal = rawDdValues.has(ptId) ? rawDdValues.get(ptId)! : Number(dd.val ?? dd.value ?? 0);
+          const status = rawDdQuality.has(ptId) ? rawDdQuality.get(ptId)! : Number(dd.status ?? 0);
+          const quality = isBadCommQuality(status) ? status : Number(dd.q ?? 0);
+          const item: RealtimeTablePointItem = {
+            id: ptId,
+            category: 'dd',
+            categoryName: '电度',
+            facId: fId,
+            facName: fName,
+            bayId: bId,
+            bayName: bName,
+            devId: dId,
+            devName: dName,
+            devAlias: dAlias,
+            pointName: dd.name || `电度计量 ${ptId}`,
+            pointAlias: dd.alias || '',
+            val: rawVal,
+            status,
+            statusName: dd.status_name || (status === 0 ? '正常' : (YC_STATUS_DICT[status] || '异常')),
+            quality
+          };
+          list.push(item);
+          pointIndexMap.set(`dd:${ptId}`, item);
         });
       });
     });
+  });
 
-    allPointList.value = list;
-  } catch (err) {
-    console.error('从 /api/scada/config 加载真实点表异常:', err);
-  }
+  allPointList.value = list;
+  realtimeRenderVersion.value++;
 };
 
 // ============================================================================
-// 3. 动态级联筛选可选项与过滤列表
+// 3. 动态级联筛选可选项、过滤列表与前端分页
 // ============================================================================
 const availableFacilities = computed(() => {
   const set = new Set<string>();
@@ -294,6 +298,21 @@ const availableDevices = computed(() => {
   return Array.from(set);
 });
 
+watch(selectedFacName, () => {
+  if (selectedBayName.value !== 'all' && !availableBays.value.includes(selectedBayName.value)) {
+    selectedBayName.value = 'all';
+  }
+  if (selectedDevName.value !== 'all' && !availableDevices.value.includes(selectedDevName.value)) {
+    selectedDevName.value = 'all';
+  }
+});
+
+watch(selectedBayName, () => {
+  if (selectedDevName.value !== 'all' && !availableDevices.value.includes(selectedDevName.value)) {
+    selectedDevName.value = 'all';
+  }
+});
+
 // 重置筛选条件
 const handleResetFilters = () => {
   selectedFacName.value = 'all';
@@ -307,7 +326,7 @@ const handleResetFilters = () => {
 const filteredPoints = computed(() => {
   let list = allPointList.value;
 
-  // 1. 类型过滤 (仅限 yc / yx / dd，不提供全部点表)
+  // 1. 类型过滤 (仅限 yc / yx / dd)
   list = list.filter(p => p.category === activeCategoryTab.value);
 
   // 2. 厂站过滤
@@ -334,8 +353,8 @@ const filteredPoints = computed(() => {
   // 6. 信号名称文本过滤
   if (signalSearchText.value.trim()) {
     const kw = signalSearchText.value.trim().toLowerCase();
-    list = list.filter(p => 
-      p.pointName.toLowerCase().includes(kw) || 
+    list = list.filter(p =>
+      p.pointName.toLowerCase().includes(kw) ||
       p.pointAlias.toLowerCase().includes(kw) ||
       String(p.id).includes(kw)
     );
@@ -343,6 +362,45 @@ const filteredPoints = computed(() => {
 
   return list;
 });
+
+// 前端分页计算
+const totalPages = computed(() => {
+  const total = filteredPoints.value.length;
+  return Math.max(1, Math.ceil(total / pageSize.value));
+});
+
+const paginatedRows = computed(() => {
+  const _v = realtimeRenderVersion.value;
+  void _v;
+  const start = (currentPage.value - 1) * pageSize.value;
+  return filteredPoints.value.slice(start, start + pageSize.value);
+});
+
+const pageStartItemIndex = computed(() => {
+  if (filteredPoints.value.length === 0) return 0;
+  return (currentPage.value - 1) * pageSize.value + 1;
+});
+
+const pageEndItemIndex = computed(() => {
+  return Math.min(currentPage.value * pageSize.value, filteredPoints.value.length);
+});
+
+const goToPage = (page: number) => {
+  const target = Math.max(1, Math.min(totalPages.value, Math.floor(page)));
+  if (target !== currentPage.value) {
+    currentPage.value = target;
+  }
+  pageJumpInput.value = String(currentPage.value);
+};
+
+const handleJumpPage = () => {
+  const parsed = parseInt(pageJumpInput.value, 10);
+  if (!isNaN(parsed)) {
+    goToPage(parsed);
+  } else {
+    pageJumpInput.value = String(currentPage.value);
+  }
+};
 
 // 统计各分类数量
 const stats = computed(() => {
@@ -366,19 +424,26 @@ const stats = computed(() => {
 });
 
 // ============================================================================
-// 4. 1.0 秒实时通信轮询同步逻辑 (严格满足用户 1s 要求，窗口最小化时不降频)
+// 4. 仅针对当前分页测点的 1.0 秒实时通信轮询同步逻辑
 // ============================================================================
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let isPolling = false;
+let pendingForcePoll = false;
+let configSyncChannel: BroadcastChannel | null = null;
 
-const pollRealtimeDataOnce = async () => {
-  if (isPolling) return;
+const pollRealtimeDataOnce = async (forceIfBusy = false) => {
+  if (isPolling) {
+    if (forceIfBusy) {
+      pendingForcePoll = true;
+    }
+    return;
+  }
   isPolling = true;
 
   try {
-    const list = allPointList.value;
-    if (list.length === 0) {
-      isPolling = false;
+    const start = (currentPage.value - 1) * pageSize.value;
+    const pageItems = filteredPoints.value.slice(start, start + pageSize.value);
+    if (pageItems.length === 0) {
       return;
     }
 
@@ -386,8 +451,8 @@ const pollRealtimeDataOnce = async () => {
     const yxIds: number[] = [];
     const ddIds: number[] = [];
 
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i];
+    for (let i = 0; i < pageItems.length; i++) {
+      const p = pageItems[i];
       if (p.category === 'yc') ycIds.push(p.id);
       else if (p.category === 'yx') yxIds.push(p.id);
       else if (p.category === 'dd') ddIds.push(p.id);
@@ -400,62 +465,56 @@ const pollRealtimeDataOnce = async () => {
     });
 
     if (res.success && res.data) {
-      const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-      lastUpdatedTime.value = nowStr;
-
-      const ycMap = new Map<number, { val: number; status: number }>();
       (res.data.yc || []).forEach(y => {
-        ycMap.set(y.id, { val: y.val, status: y.status });
-      });
-
-      const yxMap = new Map<number, { val: number; status: number; q?: number }>();
-      (res.data.yx || []).forEach(x => {
-        yxMap.set(x.id, { val: x.val, status: x.status, q: x.q });
-      });
-
-      const ddMap = new Map<number, { val: number; status: number }>();
-      (res.data.dd || []).forEach(d => {
-        ddMap.set(d.id, { val: d.val, status: d.status });
-      });
-
-      // 原位更新，避免创建新数组引发垃圾回收停顿
-      for (let i = 0; i < list.length; i++) {
-        const item = list[i];
-        if (item.category === 'yc') {
-          const fresh = ycMap.get(item.id);
-          if (fresh) {
-            item.val = fresh.val;
-            item.status = fresh.status;
-            item.statusName = YC_STATUS_DICT[fresh.status] || '正常';
-          }
-        } else if (item.category === 'yx') {
-          const fresh = yxMap.get(item.id);
-          if (fresh) {
-            item.val = fresh.val;
-            item.status = fresh.status;
-            item.statusName = YX_STATUS_DICT[fresh.status] || (fresh.val === 1 ? '合闸(1)' : '分闸(0)');
-            item.quality = fresh.q ?? 0;
-          }
-        } else if (item.category === 'dd') {
-          const fresh = ddMap.get(item.id);
-          if (fresh) {
-            item.val = fresh.val;
-            item.status = fresh.status;
-            item.statusName = fresh.status === 0 ? '正常' : '异常';
-          }
+        const item = pointIndexMap.get(`yc:${Number(y.id)}`);
+        if (item) {
+          const nextStatus = Number(y.status ?? 0);
+          item.val = Number(y.val ?? 0);
+          item.status = nextStatus;
+          item.statusName = YC_STATUS_DICT[nextStatus] || '正常';
+          item.quality = isBadCommQuality(nextStatus) ? nextStatus : 0;
         }
-      }
+      });
+
+      (res.data.yx || []).forEach(x => {
+        const item = pointIndexMap.get(`yx:${Number(x.id)}`);
+        if (item) {
+          const nextVal = x.val !== undefined ? Number(x.val) : (x.value !== undefined ? Number(x.value) : 0);
+          const nextStatus = Number(x.status ?? 0);
+          item.val = nextVal;
+          item.status = nextStatus;
+          item.statusName = YX_STATUS_DICT[nextStatus] || x.status_name || (nextStatus === 0 ? '正常' : `状态(${nextStatus})`);
+          item.quality = x.q !== undefined ? Number(x.q) : (isBadCommQuality(nextStatus) ? nextStatus : 0);
+        }
+      });
+
+      (res.data.dd || []).forEach(d => {
+        const item = pointIndexMap.get(`dd:${Number(d.id)}`);
+        if (item) {
+          const nextStatus = Number(d.status ?? 0);
+          item.val = Number(d.val ?? 0);
+          item.status = nextStatus;
+          item.statusName = nextStatus === 0 ? '正常' : (YC_STATUS_DICT[nextStatus] || '异常');
+          item.quality = isBadCommQuality(nextStatus) ? nextStatus : 0;
+        }
+      });
+
+      realtimeRenderVersion.value++;
     }
-  } catch (err) {
+  } catch {
     // 忽略偶发网络抖动
   } finally {
     isPolling = false;
+    if (pendingForcePoll) {
+      pendingForcePoll = false;
+      pollRealtimeDataOnce(false);
+    }
   }
 };
 
 const startPolling = () => {
   stopPolling();
-  // 严格定死 1000ms (1.0秒) 恒定轮询
+  // 严格定死 1000ms (1.0秒) 恒定轮询当前页测点
   pollTimer = setInterval(() => {
     if (isAutoRefreshEnabled.value) {
       pollRealtimeDataOnce();
@@ -469,18 +528,33 @@ const stopPolling = () => {
     pollTimer = null;
   }
   isPolling = false;
+  pendingForcePoll = false;
 };
 
-// 手动强制立即刷新一次
+// 手动强制立即刷新当前页
 const handleManualRefresh = async () => {
   isRefreshing.value = true;
-  await pollRealtimeDataOnce();
+  await pollRealtimeDataOnce(true);
   setTimeout(() => {
     isRefreshing.value = false;
   }, 300);
 };
 
-// 导出 CSV 表格 (仅导出当前保留的列)
+// 重载静态点表配置文件 (data/scada_config.json)
+const handleReloadStaticConfig = async () => {
+  isReloadingConfig.value = true;
+  try {
+    await loadLocalScadaConfigFile();
+    buildStaticPointsFromFacilities(scadaFacilities.value);
+    await pollRealtimeDataOnce(true);
+  } finally {
+    setTimeout(() => {
+      isReloadingConfig.value = false;
+    }, 250);
+  }
+};
+
+// 导出 CSV 表格 (遥信测量值仅导出 0/1)
 const handleExportCsv = () => {
   try {
     const list = filteredPoints.value;
@@ -498,7 +572,7 @@ const handleExportCsv = () => {
       `"${item.devName}"`,
       `"${item.devAlias}"`,
       `"${item.pointName}"`,
-      item.category === 'yx' ? (item.val === 1 ? '合闸(1)' : '分闸(0)') : item.val,
+      item.category === 'yx' ? formatYxRawValue(item.val) : item.val,
       `"${item.statusName}"`,
       item.id,
       item.quality === 0 ? '0 (有效)' : `${item.quality} (异常)`
@@ -518,49 +592,31 @@ const handleExportCsv = () => {
 };
 
 // ============================================================================
-// 5. 虚拟滚动与高帧率视口裁剪 (支持数百点平滑丝滑滚动)
+// 5. 表格滚动同步与测量值格式化
 // ============================================================================
 const tableContainerRef = ref<HTMLDivElement | null>(null);
 const headerScrollRef = ref<HTMLDivElement | null>(null);
 const rowHeight = 32;
-const scrollTop = ref<number>(0);
-const containerHeight = ref<number>(650);
 
 const onTableScroll = (e: Event) => {
   const target = e.target as HTMLElement;
   if (!target) return;
-  scrollTop.value = target.scrollTop;
   if (headerScrollRef.value) {
     headerScrollRef.value.scrollLeft = target.scrollLeft;
   }
 };
 
-const OVERSCAN = 25;
-const startIndex = computed(() => {
-  const raw = Math.floor(scrollTop.value / rowHeight);
-  return Math.max(0, raw - OVERSCAN);
-});
-
-const endIndex = computed(() => {
-  const raw = Math.floor(scrollTop.value / rowHeight);
-  const visibleCount = Math.ceil(containerHeight.value / rowHeight);
-  return Math.min(filteredPoints.value.length, raw + visibleCount + OVERSCAN);
-});
-
-const visibleRows = computed(() => {
-  return filteredPoints.value.slice(startIndex.value, endIndex.value);
-});
-
-const updateContainerHeight = () => {
-  if (tableContainerRef.value) {
-    containerHeight.value = tableContainerRef.value.clientHeight || 650;
-  }
+const formatYxRawValue = (val: unknown): string => {
+  const num = Number(val);
+  if (num === 1) return '1';
+  if (num === 0) return '0';
+  return Number.isNaN(num) ? '0' : String(num);
 };
 
-// 测点数值高亮格式化
+// 测点数值格式化 (遥信仅显示 0/1，不翻译分合闸)
 const formatDisplayValue = (item: RealtimeTablePointItem) => {
   if (item.category === 'yx') {
-    return item.val === 1 ? '1 [合闸]' : '0 [分闸]';
+    return formatYxRawValue(item.val);
   }
   if (typeof item.val === 'number') {
     if (Math.abs(item.val) >= 1000) return item.val.toFixed(2);
@@ -570,33 +626,82 @@ const formatDisplayValue = (item: RealtimeTablePointItem) => {
   return item.val ?? 0;
 };
 
+// 筛选条件或 Tab 变化时重置到第 1 页并立刻拉取当前页实时数据
+watch(
+  [activeCategoryTab, selectedFacName, selectedBayName, selectedDevName, baySearchText, signalSearchText, pageSize],
+  () => {
+    const pageChanged = currentPage.value !== 1;
+    currentPage.value = 1;
+    pageJumpInput.value = '1';
+    if (tableContainerRef.value) {
+      tableContainerRef.value.scrollTop = 0;
+    }
+    if (!pageChanged) {
+      pollRealtimeDataOnce(true);
+    }
+  }
+);
+
+// 翻页时立刻拉取新页实时数据并回到表头顶部
+watch(currentPage, (page) => {
+  pageJumpInput.value = String(page);
+  if (tableContainerRef.value) {
+    tableContainerRef.value.scrollTop = 0;
+  }
+  pollRealtimeDataOnce(true);
+});
+
+watch(totalPages, (maxPage) => {
+  if (currentPage.value > maxPage) {
+    currentPage.value = maxPage;
+    pageJumpInput.value = String(maxPage);
+  }
+});
+
+// 监听与数据集中心共享的静态点表配置变化
+watch(
+  scadaFacilities,
+  (newFacs) => {
+    buildStaticPointsFromFacilities(newFacs || []);
+    if (selectedFacName.value !== 'all' && !availableFacilities.value.includes(selectedFacName.value)) {
+      selectedFacName.value = 'all';
+    }
+  },
+  { immediate: true }
+);
+
 // 挂载与卸载
 onMounted(async () => {
-  window.addEventListener('resize', updateContainerHeight);
-  
-  // 确保点表已加载
-  try {
-    await fetchScadaConfig().catch(() => {});
-  } catch {}
+  // 直接与数据集界面共享读取本地静态配置文件 data/scada_config.json，不再请求冗长全量配置接口
+  await loadLocalScadaConfigFile();
+  buildStaticPointsFromFacilities(scadaFacilities.value || []);
 
-  await reloadStaticPoints();
-  updateContainerHeight();
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      configSyncChannel = new BroadcastChannel('scada_config_sync_channel');
+      configSyncChannel.onmessage = async (event) => {
+        if (event.data?.type === 'scada-config-updated') {
+          await loadLocalScadaConfigFile();
+          buildStaticPointsFromFacilities(scadaFacilities.value || []);
+          pollRealtimeDataOnce(true);
+        }
+      };
+    } catch {}
+  }
 
-  // 立即触发一次实时采集
-  await pollRealtimeDataOnce();
-
-  // 启动 1s 恒定轮询
+  // 立即采集当前第一页实时数据，并启动 1s 轮询
+  await pollRealtimeDataOnce(true);
   startPolling();
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', updateContainerHeight);
   stopPolling();
-});
-
-// 监听外界点表更新
-watch(scadaFacilities, () => {
-  reloadStaticPoints();
+  if (configSyncChannel) {
+    try {
+      configSyncChannel.close();
+    } catch {}
+    configSyncChannel = null;
+  }
 });
 </script>
 
@@ -611,7 +716,7 @@ watch(scadaFacilities, () => {
     ]"
   >
     <!-- ===================================================================== -->
-    <!-- 1. 顶部操作栏与分类切换 (按用户要求：无帮助/选项、无图标实时库、无全部点表) -->
+    <!-- 1. 顶部操作栏与分类切换                                                 -->
     <!-- ===================================================================== -->
     <div class="bg-[#ebe4d4] border-b border-[#c8c0ae] px-3 py-1.5 flex items-center justify-between shrink-0 select-none">
       <!-- 左侧：仅显示 遥测 / 遥信 / 电度 三大类型切换按钮 -->
@@ -645,9 +750,9 @@ watch(scadaFacilities, () => {
         </button>
       </div>
 
-      <!-- 右侧：刷新与导出工具 -->
+      <!-- 右侧：刷新、重载配置与导出工具 -->
       <div class="flex items-center gap-2">
-        <!-- 自动刷新勾选框 (恒定 1.0 秒轮询) -->
+        <!-- 自动刷新勾选框 (恒定 1.0 秒仅轮询当前页) -->
         <label class="flex items-center gap-1.5 cursor-pointer text-xs font-bold text-slate-800 bg-[#dfd7c5] px-2 py-1 border border-[#b8af9c]">
           <input 
             type="checkbox" 
@@ -661,10 +766,20 @@ watch(scadaFacilities, () => {
         <button
           @click="handleManualRefresh"
           class="px-2.5 py-1 bg-[#dfd7c5] hover:bg-[#d4cbba] active:bg-[#c9bfad] border border-[#b8af9c] flex items-center gap-1.5 text-slate-900 cursor-pointer text-xs font-bold transition-colors"
-          title="立即向现场 SCADA 接口请求最新量测值"
+          title="立即向 SCADA 接口请求当前页最新量测值"
         >
           <RefreshCw class="w-3.5 h-3.5 text-slate-700" :class="{ 'animate-spin': isRefreshing }" />
           <span>立即刷新</span>
+        </button>
+
+        <!-- 重载静态 JSON 配置 -->
+        <button
+          @click="handleReloadStaticConfig"
+          class="px-2.5 py-1 bg-[#dfd7c5] hover:bg-[#d4cbba] active:bg-[#c9bfad] border border-[#b8af9c] flex items-center gap-1.5 text-slate-900 cursor-pointer text-xs font-bold transition-colors"
+          title="重新读取本地静态配置 (data/scada_config.json)"
+        >
+          <RotateCcw class="w-3.5 h-3.5 text-slate-700" :class="{ 'animate-spin': isReloadingConfig }" />
+          <span>重载点表</span>
         </button>
 
         <!-- 导出 CSV -->
@@ -786,7 +901,7 @@ watch(scadaFacilities, () => {
     </div>
 
     <!-- ===================================================================== -->
-    <!-- 3. 核心数据表格 (仅展示用户要求的 10 个核心字段，米白底色，支持列宽拖拽) -->
+    <!-- 3. 核心数据表格 (展示 10 个核心字段，支持列宽拖拽与分页渲染)            -->
     <!-- ===================================================================== -->
     <div class="flex-1 flex flex-col min-h-0 bg-white relative overflow-hidden">
       <!-- 表头 (独立同步水平滚动) -->
@@ -884,136 +999,122 @@ watch(scadaFacilities, () => {
         </div>
       </div>
 
-      <!-- 表体数据行 (支持虚拟视口高帧率滚动) -->
+      <!-- 表体数据行 (分页渲染当前页测点) -->
       <div 
         ref="tableContainerRef"
         @scroll="onTableScroll"
         class="flex-1 overflow-auto bg-white select-text font-mono text-xs"
       >
-        <div 
-          v-if="filteredPoints.length > 0"
-          :style="{ height: `${filteredPoints.length * rowHeight}px`, position: 'relative' }"
-          class="min-w-max"
-        >
+        <div v-if="paginatedRows.length > 0" class="min-w-max">
           <div 
-            :style="{ transform: `translateY(${startIndex * rowHeight}px)` }"
-            class="absolute left-0 top-0 w-full"
+            v-for="(item, idx) in paginatedRows"
+            :key="`${item.category}-${item.id}`"
+            :style="{ height: `${rowHeight}px` }"
+            class="flex items-center border-b border-slate-200 transition-colors text-slate-800"
+            :class="[
+              idx % 2 === 0 ? 'bg-white' : 'bg-[#faf8f5]',
+              'hover:bg-[#eaf2f8]'
+            ]"
           >
+            <!-- 序号 -->
             <div 
-              v-for="(item, idx) in visibleRows"
-              :key="item.id"
-              :style="{ height: `${rowHeight}px` }"
-              class="flex items-center border-b border-slate-200 transition-colors text-slate-800"
-              :class="[
-                (startIndex + idx) % 2 === 0 ? 'bg-white' : 'bg-[#faf8f5]',
-                'hover:bg-[#eaf2f8]'
-              ]"
+              :style="{ width: `${colWidths.index}px`, minWidth: `${colWidths.index}px` }"
+              class="px-2 border-r border-slate-200 text-center text-slate-500 font-sans shrink-0 truncate"
             >
-              <!-- 序号 -->
-              <div 
-                :style="{ width: `${colWidths.index}px`, minWidth: `${colWidths.index}px` }"
-                class="px-2 border-r border-slate-200 text-center text-slate-500 font-sans shrink-0 truncate"
-              >
-                {{ startIndex + idx + 1 }}
-              </div>
+              {{ (currentPage - 1) * pageSize + idx + 1 }}
+            </div>
 
-              <!-- 厂站名称 -->
-              <div 
-                :style="{ width: `${colWidths.facName}px`, minWidth: `${colWidths.facName}px` }"
-                class="px-2 border-r border-slate-200 truncate font-sans shrink-0 text-slate-800"
-                :title="item.facName"
-              >
-                {{ item.facName }}
-              </div>
+            <!-- 厂站名称 -->
+            <div 
+              :style="{ width: `${colWidths.facName}px`, minWidth: `${colWidths.facName}px` }"
+              class="px-2 border-r border-slate-200 truncate font-sans shrink-0 text-slate-800"
+              :title="item.facName"
+            >
+              {{ item.facName }}
+            </div>
 
-              <!-- 间隔名称 -->
-              <div 
-                :style="{ width: `${colWidths.bayName}px`, minWidth: `${colWidths.bayName}px` }"
-                class="px-2 border-r border-slate-200 truncate font-sans shrink-0 text-slate-800"
-                :title="item.bayName"
-              >
-                {{ item.bayName }}
-              </div>
+            <!-- 间隔名称 -->
+            <div 
+              :style="{ width: `${colWidths.bayName}px`, minWidth: `${colWidths.bayName}px` }"
+              class="px-2 border-r border-slate-200 truncate font-sans shrink-0 text-slate-800"
+              :title="item.bayName"
+            >
+              {{ item.bayName }}
+            </div>
 
-              <!-- 设备名称 -->
-              <div 
-                :style="{ width: `${colWidths.devName}px`, minWidth: `${colWidths.devName}px` }"
-                class="px-2 border-r border-slate-200 truncate font-sans font-bold shrink-0 text-slate-900"
-                :title="item.devName"
-              >
-                {{ item.devName }}
-              </div>
+            <!-- 设备名称 -->
+            <div 
+              :style="{ width: `${colWidths.devName}px`, minWidth: `${colWidths.devName}px` }"
+              class="px-2 border-r border-slate-200 truncate font-sans font-bold shrink-0 text-slate-900"
+              :title="item.devName"
+            >
+              {{ item.devName }}
+            </div>
 
-              <!-- 装置名称 -->
-              <div 
-                :style="{ width: `${colWidths.devAlias}px`, minWidth: `${colWidths.devAlias}px` }"
-                class="px-2 border-r border-slate-200 truncate font-sans shrink-0 text-slate-600"
-                :title="item.devAlias"
-              >
-                {{ item.devAlias }}
-              </div>
+            <!-- 装置名称 -->
+            <div 
+              :style="{ width: `${colWidths.devAlias}px`, minWidth: `${colWidths.devAlias}px` }"
+              class="px-2 border-r border-slate-200 truncate font-sans shrink-0 text-slate-600"
+              :title="item.devAlias"
+            >
+              {{ item.devAlias }}
+            </div>
 
-              <!-- 信号名称 -->
-              <div 
-                :style="{ width: `${colWidths.pointName}px`, minWidth: `${colWidths.pointName}px` }"
-                class="px-2 border-r border-slate-200 truncate font-sans font-bold shrink-0 text-slate-900"
-                :title="`${item.pointName} (${item.pointAlias})`"
-              >
-                {{ item.pointName }}
-              </div>
+            <!-- 信号名称 -->
+            <div 
+              :style="{ width: `${colWidths.pointName}px`, minWidth: `${colWidths.pointName}px` }"
+              class="px-2 border-r border-slate-200 truncate font-sans font-bold shrink-0 text-slate-900"
+              :title="`${item.pointName} (${item.pointAlias})`"
+            >
+              {{ item.pointName }}
+            </div>
 
-              <!-- 实际测量值 -->
-              <div 
-                :style="{ width: `${colWidths.val}px`, minWidth: `${colWidths.val}px` }"
-                class="px-2 border-r border-slate-200 text-right shrink-0 font-bold"
+            <!-- 实际测量值 (遥信仅显示 0 / 1) -->
+            <div 
+              :style="{ width: `${colWidths.val}px`, minWidth: `${colWidths.val}px` }"
+              class="px-2 border-r border-slate-200 text-right shrink-0 font-bold"
+              :class="{
+                'text-blue-700': item.category === 'yc',
+                'text-emerald-700': item.category === 'yx' && Number(item.val) === 1,
+                'text-amber-700': item.category === 'yx' && Number(item.val) === 0,
+                'text-purple-700': item.category === 'dd'
+              }"
+            >
+              <span>{{ formatDisplayValue(item) }}</span>
+            </div>
+
+            <!-- 状态字 -->
+            <div 
+              :style="{ width: `${colWidths.status}px`, minWidth: `${colWidths.status}px` }"
+              class="px-2 border-r border-slate-200 text-center shrink-0 font-sans"
+            >
+              <span 
+                class="text-xs font-bold"
                 :class="{
-                  'text-blue-700': item.category === 'yc',
-                  'text-emerald-700': item.category === 'yx' && item.val === 1,
-                  'text-amber-700': item.category === 'yx' && item.val === 0,
-                  'text-purple-700': item.category === 'dd'
+                  'text-emerald-700': item.status === 0 || item.status === 7,
+                  'text-amber-700': item.status === 8,
+                  'text-rose-600': item.status >= 8 && item.category === 'yc'
                 }"
               >
-                <span v-if="item.category === 'yx'">
-                  {{ item.val === 1 ? '1 [合闸]' : '0 [分闸]' }}
-                </span>
-                <span v-else>
-                  {{ formatDisplayValue(item) }}
-                </span>
-              </div>
+                {{ item.statusName }}
+              </span>
+            </div>
 
-              <!-- 状态字 -->
-              <div 
-                :style="{ width: `${colWidths.status}px`, minWidth: `${colWidths.status}px` }"
-                class="px-2 border-r border-slate-200 text-center shrink-0 font-sans"
-              >
-                <span 
-                  class="text-xs font-bold"
-                  :class="{
-                    'text-emerald-700': item.status === 0 || item.status === 7,
-                    'text-amber-700': item.status === 8,
-                    'text-rose-600': item.status >= 8 && item.category === 'yc'
-                  }"
-                >
-                  {{ item.statusName }}
-                </span>
-              </div>
+            <!-- 全表序号 -->
+            <div 
+              :style="{ width: `${colWidths.pointId}px`, minWidth: `${colWidths.pointId}px` }"
+              class="px-2 border-r border-slate-200 text-center shrink-0 text-slate-700 font-mono"
+            >
+              {{ item.id }}
+            </div>
 
-              <!-- 全表序号 -->
-              <div 
-                :style="{ width: `${colWidths.pointId}px`, minWidth: `${colWidths.pointId}px` }"
-                class="px-2 border-r border-slate-200 text-center shrink-0 text-slate-700 font-mono"
-              >
-                {{ item.id }}
-              </div>
-
-              <!-- 品质 -->
-              <div 
-                :style="{ width: `${colWidths.quality}px`, minWidth: `${colWidths.quality}px` }"
-                class="px-2 text-center shrink-0 font-sans text-xs"
-                :class="item.quality === 0 ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold'"
-              >
-                {{ item.quality === 0 ? '有效 (0)' : `异常 (${item.quality})` }}
-              </div>
+            <!-- 品质 -->
+            <div 
+              :style="{ width: `${colWidths.quality}px`, minWidth: `${colWidths.quality}px` }"
+              class="px-2 text-center shrink-0 font-sans text-xs"
+              :class="item.quality === 0 ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold'"
+            >
+              {{ item.quality === 0 ? '有效 (0)' : `异常 (${item.quality})` }}
             </div>
           </div>
         </div>
@@ -1024,6 +1125,88 @@ watch(scadaFacilities, () => {
           <span class="text-sm font-bold text-slate-600">未检索到匹配的测点数据</span>
           <span class="text-xs text-slate-400">请切换遥测/遥信/电度分类或调整筛选条件后重试</span>
         </div>
+      </div>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- 4. 底部分页栏与当前页轮询状态                                           -->
+    <!-- ===================================================================== -->
+    <div class="bg-[#ebe4d4] border-t border-[#c8c0ae] px-3 py-1.5 flex items-center justify-between flex-wrap gap-2 text-xs text-slate-800 shrink-0 select-none">
+      <div class="flex items-center gap-3 font-sans">
+        <span>
+          显示第 <strong class="font-mono text-sky-900">{{ pageStartItemIndex }}</strong> - <strong class="font-mono text-sky-900">{{ pageEndItemIndex }}</strong> 条，共 <strong class="font-mono text-sky-900">{{ filteredPoints.length }}</strong> 条
+        </span>
+      </div>
+
+      <div class="flex items-center gap-1.5 font-sans">
+        <span class="text-slate-700">每页:</span>
+        <select
+          v-model.number="pageSize"
+          class="bg-white border border-[#b8af9c] px-1.5 py-0.5 text-xs font-bold text-slate-900 focus:outline-hidden focus:border-sky-600 rounded-none cursor-pointer"
+        >
+          <option :value="20">20 条</option>
+          <option :value="50">50 条</option>
+          <option :value="100">100 条</option>
+          <option :value="200">200 条</option>
+        </select>
+
+        <button
+          @click="goToPage(1)"
+          :disabled="currentPage <= 1"
+          class="px-2 py-0.5 bg-[#dfd7c5] hover:bg-[#d4cbba] border border-[#b8af9c] text-slate-900 font-bold flex items-center gap-0.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+          title="首页"
+        >
+          <ChevronsLeft class="w-3.5 h-3.5" />
+          <span>首页</span>
+        </button>
+
+        <button
+          @click="goToPage(currentPage - 1)"
+          :disabled="currentPage <= 1"
+          class="px-2 py-0.5 bg-[#dfd7c5] hover:bg-[#d4cbba] border border-[#b8af9c] text-slate-900 font-bold flex items-center gap-0.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+          title="上一页"
+        >
+          <ChevronLeft class="w-3.5 h-3.5" />
+          <span>上一页</span>
+        </button>
+
+        <span class="px-2 font-mono font-bold text-slate-900">
+          {{ currentPage }} / {{ totalPages }}
+        </span>
+
+        <button
+          @click="goToPage(currentPage + 1)"
+          :disabled="currentPage >= totalPages"
+          class="px-2 py-0.5 bg-[#dfd7c5] hover:bg-[#d4cbba] border border-[#b8af9c] text-slate-900 font-bold flex items-center gap-0.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+          title="下一页"
+        >
+          <span>下一页</span>
+          <ChevronRight class="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          @click="goToPage(totalPages)"
+          :disabled="currentPage >= totalPages"
+          class="px-2 py-0.5 bg-[#dfd7c5] hover:bg-[#d4cbba] border border-[#b8af9c] text-slate-900 font-bold flex items-center gap-0.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+          title="末页"
+        >
+          <span>末页</span>
+          <ChevronsRight class="w-3.5 h-3.5" />
+        </button>
+
+        <span class="text-slate-700 ml-1">跳至</span>
+        <input
+          v-model="pageJumpInput"
+          type="text"
+          @keyup.enter="handleJumpPage"
+          class="w-12 bg-white border border-[#b8af9c] px-1.5 py-0.5 text-xs font-mono text-center text-slate-900 focus:outline-hidden focus:border-sky-600 rounded-none"
+        />
+        <button
+          @click="handleJumpPage"
+          class="px-2 py-0.5 bg-[#dfd7c5] hover:bg-[#d4cbba] border border-[#b8af9c] text-slate-900 font-bold cursor-pointer"
+        >
+          跳转
+        </button>
       </div>
     </div>
   </div>

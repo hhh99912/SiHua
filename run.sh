@@ -80,8 +80,8 @@ fi
 export GDK_SCALE=1
 export GDK_DPI_SCALE=1
 export SCADA_SCALE_FACTOR=1
-export SCADA_FONT_HINTING=full
-export FREETYPE_PROPERTIES="truetype:interpreter-version=40 cff:no-stem-darkening=0 type1:no-stem-darkening=0 autofitter:warping=1"
+export SCADA_FONT_HINTING="${SCADA_FONT_HINTING:-medium}"
+export FREETYPE_PROPERTIES="truetype:interpreter-version=40 cff:no-stem-darkening=0 type1:no-stem-darkening=0"
 
 # 5. 字体缓存优化
 if [ -f "/etc/fonts/fonts.conf" ]; then
@@ -235,8 +235,7 @@ exec "$TARGET_BIN" \
   --disable-backgrounding-occluded-windows \
   --force-device-scale-factor=1 \
   --high-dpi-support=1 \
-  --font-render-hinting=slight \
-  --disable-lcd-text \
+  --font-render-hinting="${SCADA_FONT_HINTING:-medium}" \
   --disable-font-subpixel-positioning \
   --enable-font-antialiasing \
   --disable-gpu-rasterization \

@@ -12,10 +12,16 @@ import {
   cachedRealtimeYx,
   cachedRealtimeDd,
   getScadaPointLiveValue,
-  getPointReactiveRef
+  getPointReactiveRef,
+  getPointQualityReactiveRef,
+  notifyPointChanged,
+  notifyPointQualityChanged,
+  scadaConfigVersion,
+  isBadCommQuality,
+  findScadaPointDef
 } from './scadaClient';
 
-export { scadaLiveTick };
+export { scadaLiveTick, isBadCommQuality };
 
 /**
  * Smart Component & Asset Unique Duplicate Name Generator
@@ -246,9 +252,16 @@ export function syncDatasetFastIndex(datasets?: DatasetItem[]) {
               globalPointIndex.set(String(pt.pointId), numVal);
               if (!isNaN(ptId) && ptId > 0) {
                 rawYcValues.set(ptId, numVal);
-                // 工业标准：0 为正常品质，严禁误设为 1 导致正常遥测全部显示为灰色 (#94a3b8)
-                const quality = (pt as any).status !== undefined ? Number((pt as any).status) : 0;
-                rawYcQuality.set(ptId, quality);
+                notifyPointChanged(ptId, numVal);
+                // 工业标准：仅当点表明确携带 status 或当前尚未采集到品质时才初始化，避免覆盖实时轮询得到的真实通讯品质
+                if ((pt as any).status !== undefined) {
+                  const quality = Number((pt as any).status);
+                  rawYcQuality.set(ptId, quality);
+                  notifyPointQualityChanged(ptId, quality);
+                } else if (!rawYcQuality.has(ptId)) {
+                  rawYcQuality.set(ptId, 0);
+                  notifyPointQualityChanged(ptId, 0);
+                }
               }
             }
           }
@@ -261,8 +274,15 @@ export function syncDatasetFastIndex(datasets?: DatasetItem[]) {
               globalPointIndex.set(String(pt.pointId), numVal);
               if (!isNaN(ptId) && ptId > 0) {
                 rawYxValues.set(ptId, numVal);
-                const quality = (pt as any).status !== undefined ? Number((pt as any).status) : 0;
-                rawYxQuality.set(ptId, quality);
+                notifyPointChanged(ptId, numVal);
+                if ((pt as any).status !== undefined) {
+                  const quality = Number((pt as any).status);
+                  rawYxQuality.set(ptId, quality);
+                  notifyPointQualityChanged(ptId, quality);
+                } else if (!rawYxQuality.has(ptId)) {
+                  rawYxQuality.set(ptId, 0);
+                  notifyPointQualityChanged(ptId, 0);
+                }
               }
             }
           }
@@ -274,7 +294,15 @@ export function syncDatasetFastIndex(datasets?: DatasetItem[]) {
               globalPointIndex.set(`${devId}_DD_${pt.pointId}`, numVal);
               if (!isNaN(ptId) && ptId > 0) {
                 rawDdValues.set(ptId, numVal);
-                rawDdQuality.set(ptId, 0);
+                notifyPointChanged(ptId, numVal);
+                if ((pt as any).status !== undefined) {
+                  const quality = Number((pt as any).status);
+                  rawDdQuality.set(ptId, quality);
+                  notifyPointQualityChanged(ptId, quality);
+                } else if (!rawDdQuality.has(ptId)) {
+                  rawDdQuality.set(ptId, 0);
+                  notifyPointQualityChanged(ptId, 0);
+                }
               }
             }
           }
@@ -513,35 +541,188 @@ export function resolveDynamicObjectValues(
 
 /**
 /**
- * 400+ 测点精准局部响应式订阅解析器 (极速硬件低载核心)
- * 无论传入纯数字 ID (62000001)、设备复合键 (7000001_YC_62000001) 还是绑定表达式，
- * 均能精准剥离提取出测点 ID，订阅独立的轻量响应式触发器。
- * 彻底杜绝回退到全局脉冲 scadaLiveTick 引发全图 400+ 图元同时重绘！
+ * 解析组件最终用于“画面数值/状态实时显示与局部订阅”的有效测点 ID。
+ * 关键修复：对于绑定了 遥调(YT) 或 遥控(YK) 的图元，mapping.pointId 存的是控制通道号(yt_id/yk_id)，
+ * 实时库不会下发 yt_id/yk_id，而是下发其关联的返校遥测(targetVerificationPointId / targetYcPointId)或返校遥信！
+ * 若直接用 mapping.pointId 查 rawYcValues 或订阅 getPointReactiveRef，会导致遥调下值后画面数值永不刷新。
  */
-export function subscribeComponentPointReactive(component: ScreenComponent, candidateKeys: any[] = []): void {
+export function resolveComponentDisplayPointId(
+  component: ScreenComponent | undefined,
+  candidateKeys: any[] = []
+): { pointId: number; channelType: 'yc' | 'yx' | 'dd' | 'unknown' } {
+  if (!component) return { pointId: -1, channelType: 'unknown' };
+
+  const mapping: any = component.data?.mapping || {};
+  const bindings: any = component.data?.bindings || {};
+  const action: any = component.data?.action;
+  const pCat = String(mapping.pointCategory || '').toLowerCase();
+
+  const isYt =
+    pCat === 'teleregulation' ||
+    pCat === 'yt' ||
+    Boolean(mapping.yt_id || mapping.ytPointId) ||
+    action?.type === 'tele-regulation';
+
+  const isYk =
+    pCat === 'telecontrol' ||
+    pCat === 'yk' ||
+    Boolean(mapping.yk_id || mapping.ykPointId) ||
+    action?.type === 'tele-control';
+
+  // 1. 遥调 (YT) 图元优先映射到其关联反馈遥测 (YC) 点号
+  if (isYt) {
+    const explicitYc =
+      mapping.targetVerificationPointId ||
+      mapping.targetYcPointId ||
+      action?.targetVerificationPointId ||
+      action?.targetPointId;
+    if (explicitYc !== undefined && explicitYc !== null && explicitYc !== '') {
+      const parsedExplicit = parseScadaPointKey(explicitYc);
+      if (parsedExplicit.pointId > 0) {
+        return { pointId: parsedExplicit.pointId, channelType: 'yc' };
+      }
+    }
+
+    const bindValKey = bindings.value || mapping.valueKey;
+    if (bindValKey !== undefined && bindValKey !== null && bindValKey !== '') {
+      const parsedVal = parseScadaPointKey(bindValKey);
+      if (parsedVal.pointId > 0 && parsedVal.category !== 'yt') {
+        return { pointId: parsedVal.pointId, channelType: 'yc' };
+      }
+    }
+
+    const ytIdRaw = mapping.pointId ?? mapping.yt_id ?? mapping.ytPointId ?? action?.yt_id ?? action?.pointId;
+    const parsedYt = parseScadaPointKey(ytIdRaw);
+    if (parsedYt.pointId > 0) {
+      const def = findScadaPointDef(parsedYt.pointId);
+      const fbId = Number(def.point?.targetVerificationPointId || def.point?.targetYcPointId);
+      if (!isNaN(fbId) && fbId > 0) {
+        return { pointId: fbId, channelType: 'yc' };
+      }
+    }
+  }
+
+  // 2. 遥控 (YK) 图元优先映射到其关联反馈遥信 (YX) 点号
+  if (isYk) {
+    const explicitYx =
+      mapping.targetVerificationPointId ||
+      mapping.targetYxPointId ||
+      action?.targetVerificationPointId ||
+      action?.targetPointId;
+    if (explicitYx !== undefined && explicitYx !== null && explicitYx !== '') {
+      const parsedExplicit = parseScadaPointKey(explicitYx);
+      if (parsedExplicit.pointId > 0) {
+        return { pointId: parsedExplicit.pointId, channelType: 'yx' };
+      }
+    }
+
+    const bindStateKey = bindings.state || mapping.stateKey;
+    if (bindStateKey !== undefined && bindStateKey !== null && bindStateKey !== '') {
+      const parsedState = parseScadaPointKey(bindStateKey);
+      if (parsedState.pointId > 0) {
+        return { pointId: parsedState.pointId, channelType: 'yx' };
+      }
+    }
+
+    const ykIdRaw = mapping.pointId ?? mapping.yk_id ?? mapping.ykPointId ?? action?.yk_id ?? action?.pointId;
+    const parsedYk = parseScadaPointKey(ykIdRaw);
+    if (parsedYk.pointId > 0) {
+      const def = findScadaPointDef(parsedYk.pointId);
+      const fbId = Number(def.point?.targetVerificationPointId || def.point?.targetYxPointId);
+      if (!isNaN(fbId) && fbId > 0) {
+        return { pointId: fbId, channelType: 'yx' };
+      }
+    }
+  }
+
+  // 3. 常规测点解析：先看显式绑定表达式，再看 pointId；若查表发现是 YT/YK，则自动重定向到返校点
   const keys = [
-    component?.data?.mapping?.pointId,
-    component?.data?.mapping?.valueKey,
-    component?.data?.bindings?.value,
-    component?.data?.mapping?.stateKey,
-    component?.data?.bindings?.state,
+    bindings.value,
+    mapping.valueKey,
+    bindings.state,
+    mapping.stateKey,
+    mapping.yc_id,
+    mapping.dd_id,
+    mapping.yx_id,
+    mapping.pointId,
+    component.customProps?.pointId,
     ...candidateKeys
   ];
 
-  let resolvedPid = -1;
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     if (k !== undefined && k !== null && k !== '') {
       const parsed = parseScadaPointKey(k);
       if (parsed.pointId > 0) {
-        resolvedPid = parsed.pointId;
-        break;
+        const def = findScadaPointDef(parsed.pointId);
+        if (def.category === 'yt') {
+          const fbId = Number(def.point?.targetVerificationPointId || def.point?.targetYcPointId);
+          if (!isNaN(fbId) && fbId > 0) return { pointId: fbId, channelType: 'yc' };
+        }
+        if (def.category === 'yk') {
+          const fbId = Number(def.point?.targetVerificationPointId || def.point?.targetYxPointId);
+          if (!isNaN(fbId) && fbId > 0) return { pointId: fbId, channelType: 'yx' };
+        }
+        const ch =
+          parsed.category === 'yc' || def.category === 'yc'
+            ? 'yc'
+            : (parsed.category === 'yx' || def.category === 'yx'
+              ? 'yx'
+              : (parsed.category === 'dd' || def.category === 'dd' ? 'dd' : 'unknown'));
+        return { pointId: parsed.pointId, channelType: ch };
       }
     }
   }
 
-  if (resolvedPid > 0) {
-    const _ = getPointReactiveRef(resolvedPid).value;
+  return { pointId: -1, channelType: 'unknown' };
+}
+
+/**
+ * 400+ 测点精准局部响应式订阅解析器 (极速硬件低载核心)
+ * 无论传入纯数字 ID (62000001)、设备复合键 (7000001_YC_62000001)、遥调返校点还是绑定表达式，
+ * 均能精准剥离提取出真正实时下发的测点 ID，订阅独立的轻量响应式触发器。
+ * 彻底杜绝回退到全局脉冲 scadaLiveTick 引发全图 400+ 图元同时重绘！
+ */
+export function subscribeComponentPointReactive(component: ScreenComponent, candidateKeys: any[] = []): void {
+  // 订阅配置版本号，确保 /api/scada/config 异步加载完成后能自动重新解析 YT->YC / YK->YX 返校绑定
+  const _cfgVer = scadaConfigVersion.value;
+  const subscribed = new Set<number>();
+
+  // 1. 优先订阅实际显示/返校测点 ID（解决遥调 YT 图元只订阅到 ytId 而不响应反馈 YC 更新的问题）
+  const effective = resolveComponentDisplayPointId(component, candidateKeys);
+  if (effective.pointId > 0) {
+    subscribed.add(effective.pointId);
+    const _ = getPointReactiveRef(effective.pointId).value;
+  }
+
+  // 2. 同时补充订阅显式候选键中解析出的其它非控制实测点（例如同时绑定了 value 与 state）
+  const keys = [
+    component?.data?.bindings?.value,
+    component?.data?.mapping?.valueKey,
+    component?.data?.bindings?.state,
+    component?.data?.mapping?.stateKey,
+    component?.data?.mapping?.pointId,
+    ...candidateKeys
+  ];
+
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k !== undefined && k !== null && k !== '') {
+      const parsed = parseScadaPointKey(k);
+      if (parsed.pointId > 0 && !subscribed.has(parsed.pointId)) {
+        const def = findScadaPointDef(parsed.pointId);
+        if (def.category === 'yt' || def.category === 'yk') {
+          const fbId = Number(def.point?.targetVerificationPointId || def.point?.targetYcPointId || def.point?.targetYxPointId);
+          if (!isNaN(fbId) && fbId > 0 && !subscribed.has(fbId)) {
+            subscribed.add(fbId);
+            const _ = getPointReactiveRef(fbId).value;
+          }
+        } else {
+          subscribed.add(parsed.pointId);
+          const _ = getPointReactiveRef(parsed.pointId).value;
+        }
+      }
+    }
   }
   // 核心优化：未绑定测点的图元属于纯静态文本/线条/装饰框，绝不挂载全局 scadaLiveTick！
   // 彻底消除变电站任一测点波动导致全图数百个静态图元每秒被动重复 diff 与重绘。
@@ -561,24 +742,55 @@ export function getComponentLiveValue(
   if (!component) return { value: 0, state: 0, unit: '', label: '', quality: 0 };
 
   const dataConfig = component.data;
-  const mapping = dataConfig?.mapping || {};
-  const bindings = dataConfig?.bindings || {};
+  const mapping: any = dataConfig?.mapping || {};
+  const bindings: any = dataConfig?.bindings || {};
   const datasetId = dataConfig?.datasetId;
 
-  const valueKey = bindings.value || mapping.valueKey || (mapping.pointCategory === 'telemetry' ? mapping.pointId : undefined);
-  const stateKey = bindings.state || mapping.stateKey || (mapping.pointCategory === 'teleSignal' ? mapping.pointId : undefined);
-  const unit = (mapping as any).unit || component.customProps?.unit || '';
+  const effective = resolveComponentDisplayPointId(component);
+  const pCat = String(mapping.pointCategory || '').toLowerCase();
+  const isYtLike = pCat === 'teleregulation' || pCat === 'yt' || Boolean(mapping.yt_id || mapping.ytPointId);
+  const isYkLike = pCat === 'telecontrol' || pCat === 'yk' || Boolean(mapping.yk_id || mapping.ykPointId);
+
+  const valueKey =
+    bindings.value ||
+    mapping.valueKey ||
+    ((pCat === 'telemetry' || pCat === 'yc' || pCat === 'energy' || pCat === 'dd')
+      ? mapping.pointId
+      : (isYtLike && effective.pointId > 0 ? String(effective.pointId) : undefined));
+  const stateKey =
+    bindings.state ||
+    mapping.stateKey ||
+    ((pCat === 'telesignal' || pCat === 'yx')
+      ? mapping.pointId
+      : (isYkLike && effective.pointId > 0 ? String(effective.pointId) : undefined));
+  const unit = mapping.unit || component.customProps?.unit || '';
   const label = mapping.pointName || mapping.deviceName || component.name || '';
 
   let value: any = undefined;
   let state: any = undefined;
 
-  // Direct fast check in raw memory maps if pointId is available
-  if (mapping.pointId !== undefined && mapping.pointId !== null && mapping.pointId !== '') {
+  // 1. Direct fast check using effective display point ID (handles YT->YC, YK->YX, YC, YX, DD)
+  if (effective.pointId > 0) {
+    if (effective.channelType === 'dd' && rawDdValues.has(effective.pointId)) {
+      value = rawDdValues.get(effective.pointId);
+    } else if (rawYcValues.has(effective.pointId)) {
+      value = rawYcValues.get(effective.pointId);
+    } else if (rawDdValues.has(effective.pointId)) {
+      value = rawDdValues.get(effective.pointId);
+    }
+    if (rawYxValues.has(effective.pointId)) {
+      state = rawYxValues.get(effective.pointId);
+    }
+  }
+
+  // 2. Direct fallback check on mapping.pointId if not yet resolved
+  if (value === undefined && state === undefined && mapping.pointId !== undefined && mapping.pointId !== null && mapping.pointId !== '') {
     const pid = Number(mapping.pointId);
     if (!isNaN(pid) && pid > 0) {
       if (rawYcValues.has(pid)) {
         value = rawYcValues.get(pid);
+      } else if (rawDdValues.has(pid)) {
+        value = rawDdValues.get(pid);
       }
       if (rawYxValues.has(pid)) {
         state = rawYxValues.get(pid);
@@ -612,9 +824,9 @@ export function getComponentLiveValue(
   if (value === undefined) value = 0;
   if (state === undefined) state = value;
 
-  const isChart = ['chart-line', 'chart-bar', 'chart-pie', 'chart-gauge', 'chart-radar', 'gauge-dashboard', 'chart-realtime-curve', 'chart-realtime-bar'].includes(component.type);
+  const isChart = ['chart-radar', 'gauge-dashboard', 'chart-realtime-curve', 'chart-realtime-bar'].includes(component.type);
   if (!isChart) {
-    const hasBinding = !!(valueKey || stateKey);
+    const hasBinding = !!(valueKey || stateKey || effective.pointId > 0);
     const floatVal = typeof value === 'number' ? (isNaN(value) ? 0 : value) : (parseFloat(String(value)) || 0);
     const numState = typeof state === 'number' ? (isNaN(state) ? 0 : state) : (parseFloat(String(state)) || 0);
     const quality = hasBinding ? 1 : 0;
@@ -641,9 +853,49 @@ export function getComponentLiveValue(
 export const resolveComponentDynamicData = getComponentLiveValue;
 
 /**
- * 获取组件对应遥测/电度测点的质量状态 (0: 正常, 1: 质量差/无效)
+ * 获取组件对应遥测/电度/遥调反馈测点的通讯质量状态 (0: 正常, 1: 无效, 2: 坏数据, 3: 封锁, 4: 工况退出)
+ * 当 subscribeLive 为 true 时，建立针对该测点品质的轻量 Vue 响应式订阅，确保通讯恢复后立即恢复正常颜色、质量变差时及时变灰
  */
-export function getComponentPointQuality(component: ScreenComponent): number {
+export function getComponentPointQuality(component: ScreenComponent, subscribeLive = false): number {
+  if (subscribeLive) {
+    const _cfgVer = scadaConfigVersion.value;
+  }
+
+  const readQualityById = (ptId: number, channelType?: 'yc' | 'yx' | 'dd' | 'unknown'): number | undefined => {
+    if (subscribeLive && ptId > 0) {
+      const _q = getPointQualityReactiveRef(ptId).value;
+    }
+    if (channelType === 'yx') {
+      if (rawYxQuality.has(ptId)) return rawYxQuality.get(ptId)!;
+      const yxItem = cachedRealtimeYx.get(ptId);
+      if (yxItem && yxItem.status !== undefined) return yxItem.status;
+      return undefined;
+    }
+    if (channelType === 'dd') {
+      if (rawDdQuality.has(ptId)) return rawDdQuality.get(ptId)!;
+      const ddItem = cachedRealtimeDd.get(ptId);
+      if (ddItem && ddItem.status !== undefined) return ddItem.status;
+    }
+    if (rawYcQuality.has(ptId)) {
+      return rawYcQuality.get(ptId)!;
+    }
+    if (rawDdQuality.has(ptId)) {
+      return rawDdQuality.get(ptId)!;
+    }
+    const ycItem = cachedRealtimeYc.get(ptId);
+    if (ycItem && ycItem.status !== undefined) return ycItem.status;
+    const ddItem = cachedRealtimeDd.get(ptId);
+    if (ddItem && ddItem.status !== undefined) return ddItem.status;
+    return undefined;
+  };
+
+  const effective = resolveComponentDisplayPointId(component);
+  if (effective.pointId > 0) {
+    const q = readQualityById(effective.pointId, effective.channelType);
+    if (q !== undefined) return q;
+    return 0;
+  }
+
   const mapping: any = component.data?.mapping || {};
   const valKey = component.data?.bindings?.value ||
                  mapping.valueKey ||
@@ -655,16 +907,8 @@ export function getComponentPointQuality(component: ScreenComponent): number {
 
   const parsed = parseScadaPointKey(valKey);
   if (parsed.pointId > 0) {
-    if (rawYcQuality.has(parsed.pointId)) {
-      return rawYcQuality.get(parsed.pointId)!;
-    }
-    if (rawDdQuality.has(parsed.pointId)) {
-      return rawDdQuality.get(parsed.pointId)!;
-    }
-    const ycItem = cachedRealtimeYc.get(parsed.pointId);
-    if (ycItem && ycItem.status !== undefined) return ycItem.status;
-    const ddItem = cachedRealtimeDd.get(parsed.pointId);
-    if (ddItem && ddItem.status !== undefined) return ddItem.status;
+    const q = readQualityById(parsed.pointId, parsed.category === 'yc' || parsed.category === 'dd' || parsed.category === 'yx' ? parsed.category : undefined);
+    if (q !== undefined) return q;
   }
   return 0;
 }
@@ -672,6 +916,7 @@ export function getComponentPointQuality(component: ScreenComponent): number {
 /**
  * Ultra-Fast Direct Numeric Extractor for Numeric Components
  * Guarantees direct O(1) integer lookup in raw memory with seamless fallback to dataset lookup.
+ * 支持普通遥测(YC)、电度(DD)、以及绑定了反馈遥测的遥调(YT)测点同频实时刷新。
  */
 export function getComponentLiveNumericValue(
   component: ScreenComponent,
@@ -697,21 +942,46 @@ export function getComponentLiveNumericValue(
     }
   }
 
-  // 2. Check for dynamic data bindings / mapping keys
+  // 2. Fast path A0: Resolve effective live display point ID (automatically maps YT -> targetVerificationYC, YK -> targetVerificationYX)
+  const effective = resolveComponentDisplayPointId(component);
+  if (effective.pointId > 0) {
+    if (effective.channelType === 'dd' && rawDdValues.has(effective.pointId)) {
+      return rawDdValues.get(effective.pointId)!;
+    }
+    if (effective.channelType === 'yx' && rawYxValues.has(effective.pointId)) {
+      return rawYxValues.get(effective.pointId)!;
+    }
+    if (rawYcValues.has(effective.pointId)) {
+      return rawYcValues.get(effective.pointId)!;
+    }
+    if (rawDdValues.has(effective.pointId)) {
+      return rawDdValues.get(effective.pointId)!;
+    }
+    if (rawYxValues.has(effective.pointId)) {
+      return rawYxValues.get(effective.pointId)!;
+    }
+  }
+
+  // 3. Check for dynamic data bindings / mapping keys
+  const mapping: any = component.data?.mapping || {};
   const valKey = component.data?.bindings?.value ||
-                 component.data?.mapping?.valueKey ||
-                 component.data?.mapping?.pointId ||
+                 mapping.valueKey ||
+                 (effective.pointId > 0 ? String(effective.pointId) : undefined) ||
+                 mapping.pointId ||
                  component.data?.bindings?.state ||
-                 component.data?.mapping?.stateKey;
+                 mapping.stateKey;
   const datasetId = component.data?.datasetId;
 
   if (valKey !== undefined && valKey !== null && valKey !== '') {
     // Fast path A: if numeric pointId is stored directly in mapping
-    if (component.data?.mapping?.pointId !== undefined && component.data?.mapping?.pointId !== null && component.data.mapping.pointId !== '') {
-      const pid = Number(component.data.mapping.pointId);
+    if (mapping.pointId !== undefined && mapping.pointId !== null && mapping.pointId !== '') {
+      const pid = Number(mapping.pointId);
       if (!isNaN(pid) && pid > 0) {
         if (rawYcValues.has(pid)) {
           return rawYcValues.get(pid)!;
+        }
+        if (rawDdValues.has(pid)) {
+          return rawDdValues.get(pid)!;
         }
         if (rawYxValues.has(pid)) {
           return rawYxValues.get(pid)!;
@@ -719,14 +989,21 @@ export function getComponentLiveNumericValue(
       }
     }
 
-    // Fast path B: resolve via resolveDataPointValue
+    // Fast path B: resolve via resolveDataPointValue (if effective YC ID resolved, check it first)
+    if (effective.pointId > 0) {
+      const resolvedEffective = resolveDataPointValue(datasets, datasetId, String(effective.pointId), undefined);
+      if (resolvedEffective !== undefined && resolvedEffective !== null) {
+        return parseStrictNumber(resolvedEffective, fallback);
+      }
+    }
+
     const resolved = resolveDataPointValue(datasets, datasetId, String(valKey), undefined);
     if (resolved !== undefined && resolved !== null) {
       return parseStrictNumber(resolved, fallback);
     }
   }
 
-  // 3. Fallback: staticData / customProps / component.data.value
+  // 4. Fallback: staticData / customProps / component.data.value
   if (component.data?.staticData !== undefined && component.data?.staticData !== null) {
     if (typeof component.data.staticData === 'object') {
       if (component.data.staticData.value !== undefined) {
@@ -776,16 +1053,27 @@ export function resolveTeleSignalState(
   }
   let num: number | undefined = undefined;
 
+  const effective = component ? resolveComponentDisplayPointId(component, [stateKey]) : { pointId: -1, channelType: 'unknown' as const };
   const effStateKey = stateKey ||
                       component?.data?.bindings?.state ||
                       component?.data?.mapping?.stateKey ||
+                      (effective.pointId > 0 ? String(effective.pointId) : undefined) ||
                       component?.data?.mapping?.pointId ||
                       component?.data?.bindings?.value ||
                       component?.data?.mapping?.valueKey;
   const effDatasetId = datasetId || component?.data?.datasetId;
 
-  // 1. Direct pointId check from component mapping
-  if (component?.data?.mapping?.pointId !== undefined && component?.data?.mapping?.pointId !== null && component.data.mapping.pointId !== '') {
+  // 1. Direct check via effective display pointId (maps YK -> verification YX automatically)
+  if (effective.pointId > 0) {
+    if (rawYxValues.has(effective.pointId)) {
+      num = rawYxValues.get(effective.pointId);
+    } else if (rawYcValues.has(effective.pointId)) {
+      num = rawYcValues.get(effective.pointId);
+    }
+  }
+
+  // 1.1 Direct pointId check from component mapping
+  if (num === undefined && component?.data?.mapping?.pointId !== undefined && component?.data?.mapping?.pointId !== null && component.data.mapping.pointId !== '') {
     const pid = Number(component.data.mapping.pointId);
     if (!isNaN(pid) && pid > 0) {
       if (rawYxValues.has(pid)) {

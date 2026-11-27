@@ -48,7 +48,6 @@ const compiledHtml = computed(() => {
 <template>
   <div 
     class="w-full h-full relative overflow-hidden select-none"
-    :style="{ opacity: component.style.opacity ?? 1 }"
     v-html="compiledHtml"
   />
 </template>

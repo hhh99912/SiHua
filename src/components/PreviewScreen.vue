@@ -2,8 +2,6 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import {
   X,
-  Maximize,
-  Minimize,
   Play,
   Pause,
   Monitor,
@@ -21,7 +19,6 @@ import {
   Edit3,
   RefreshCw,
   Eye,
-  LogOut,
   Info,
   CheckCircle2,
   Tv,
@@ -57,7 +54,7 @@ import {
 } from 'lucide-vue-next';
 import { ScreenConfig, ScreenComponent, DatasetItem, ScreenItem, ScadaDeviceItem } from '../types';
 import { PRESET_SCADA_DEVICES } from '../data/presetDatasets';
-import { currentUser, canEditCanvas } from '../utils/auth';
+import { currentUser, canEditCanvas, isLoggedIn } from '../utils/auth';
 import {
   fetchScadaRealtime,
   getAssociatedPointIdsFromComponents,
@@ -68,13 +65,15 @@ import {
   findScadaPointDef,
   getFastLiveYc,
   getFastLiveYx,
+  getFastLiveDd,
   scadaLiveTick,
   flashingYxPoints,
   flashingVersion,
   clearScreenFlash,
   clearAllFlash,
   isPointFlashing,
-  isYxFlashingStatus
+  isYxFlashingStatus,
+  globalUnconfirmedAlarmCount
 } from '../utils/scadaClient';
 import WidgetRenderer from './widgets/WidgetRenderer.vue';
 import RealtimeAlarmModal from './RealtimeAlarmModal.vue';
@@ -82,6 +81,7 @@ import LoginModal from './LoginModal.vue';
 import ScadaTeleControlModal from './ScadaTeleControlModal.vue';
 import ScadaTeleRegulationModal from './ScadaTeleRegulationModal.vue';
 import ScadaRealtimeCurveModal from './ScadaRealtimeCurveModal.vue';
+import ScadaHistoryCurveModal from './ScadaHistoryCurveModal.vue';
 import { windowToggleFullscreen } from '../utils/platform';
 
 interface Props {
@@ -94,6 +94,7 @@ interface Props {
   indexScreenId?: string;
   indexScreenName?: string;
   isEmbedded?: boolean;
+  reloadKey?: number;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -102,6 +103,7 @@ const props = withDefaults(defineProps<Props>(), {
   isStreaming: true,
   datasets: () => [],
   components: () => [],
+  reloadKey: 0,
   screen: () => ({
     id: 'default-screen',
     name: '监控运行',
@@ -110,6 +112,8 @@ const props = withDefaults(defineProps<Props>(), {
     backgroundColor: '#080f1e'
   })
 });
+
+const localReloadGen = ref(0);
 
 // 安全大屏与图元计算属性：保证即便外部延迟传入，视图也绝不报错白屏
 const currentActiveScreen = computed(() => {
@@ -138,6 +142,9 @@ const effectiveScreen = computed<ScreenConfig>(() => {
 });
 
 const effectiveComponents = computed<ScreenComponent[]>(() => {
+  if (props.screen && props.screen.id && Array.isArray(props.components)) {
+    return props.components;
+  }
   if (props.components && props.components.length > 0) {
     return props.components;
   }
@@ -147,8 +154,11 @@ const effectiveComponents = computed<ScreenComponent[]>(() => {
   return [];
 });
 
+const effectiveReloadKey = computed(() => `${props.reloadKey || 0}-${localReloadGen.value}-${effectiveScreen.value?.id || ''}`);
+
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'exit:to-editor'): void;
   (e: 'toggle:streaming'): void;
   (e: 'switch:screen', screenId: string): void;
   (e: 'reload:current-screen'): void;
@@ -564,7 +574,7 @@ const latestRollingAlarm = ref({
 
 // GE-SCADA 底部状态栏核心指标
 const safetyDays = ref(1428); // 变电站安全运行天数
-const unconfirmedAlarmCount = ref(12); // 未复归告警数量
+const unconfirmedAlarmCount = computed(() => globalUnconfirmedAlarmCount.value); // 未复归告警数量 (实时同步全局状态)
 const showScreenMenu = ref(false); // 底部画面快速切换菜单
 
 // Precision Clock (时间到秒，1000ms 频率避免高频重绘卡顿)
@@ -618,6 +628,17 @@ const openRealtimeCurve = (comp: ScreenComponent | null) => {
   closeContextMenu();
 };
 
+// 单测点日历史曲线模态框状态 (遥测组件专用：今日/昨日/自选某天，单次拉取无实时刷新)
+const showHistoryCurveModal = ref(false);
+const historyCurveTargetComp = ref<ScreenComponent | null>(null);
+
+const openHistoryCurve = (comp: ScreenComponent | null) => {
+  if (!comp) return;
+  historyCurveTargetComp.value = comp;
+  showHistoryCurveModal.value = true;
+  closeContextMenu();
+};
+
 // Hovered Point Tooltip State (浮标格式: 间隔-设备-测点名称，简洁紧凑)
 const hoverTooltip = ref<{
   visible: boolean;
@@ -654,7 +675,7 @@ const scheduleNextPoll = (delayMs: number = 1000) => {
 const pollAssociatedRealtimeData = async () => {
   if (isPollingRealtime || isUnmounted) return;
   // 关键优化：仅提取当前激活画面的测点，严禁将全工程全部画面的几千个测点全量叠加发送
-  const { yc_ids, yx_ids, dd_ids } = getAssociatedPointIdsFromComponents(props.components);
+  const { yc_ids, yx_ids, dd_ids } = getAssociatedPointIdsFromComponents(effectiveComponents.value);
   const totalPoints = yc_ids.length + yx_ids.length + (dd_ids ? dd_ids.length : 0);
   if (totalPoints === 0) {
     scheduleNextPoll(2000);
@@ -673,15 +694,41 @@ const pollAssociatedRealtimeData = async () => {
   }
 };
 
-// Handle Reload Current Screen (重新加载当前画面)
+// 遥控/遥调下发成功后立即主动拉取一次最新实时数值，消除等待下一轮轮询的延迟
+const triggerImmediateRealtimePoll = () => {
+  scadaLiveTick.value++;
+  if (isUnmounted) return;
+  if (!isPollingRealtime) {
+    pollAssociatedRealtimeData();
+  } else {
+    setTimeout(() => {
+      if (!isUnmounted && !isPollingRealtime) {
+        pollAssociatedRealtimeData();
+      }
+    }, 180);
+  }
+};
+
+// Handle Reload Current Screen (完全重新加载当前画面：销毁并重建所有图形组件，不用任何遗留)
 const handleReloadCurrentScreen = async () => {
   if (isTriggeringScada.value) return;
   isTriggeringScada.value = true;
-  scadaTriggerStatus.value = '正在重新加载当前画面...';
+  scadaTriggerStatus.value = '正在完全重新加载当前画面...';
+  const prevReloadKey = props.reloadKey;
   try {
+    hoverTooltip.value = null;
+    contextMenu.value.visible = false;
+    clearTimeout(hoverTimer);
+    localReloadGen.value++;
     emit('reload:current-screen');
     invalidateAssociatedPointsCache();
-    const { yc_ids, yx_ids, dd_ids } = getAssociatedPointIdsFromComponents(props.components, props.screens);
+    await nextTick();
+    // 等待父容器从磁盘彻底重新读取 JSON 并更新 reloadKey 与 components
+    if (props.reloadKey === prevReloadKey) {
+      await new Promise(resolve => setTimeout(resolve, 180));
+      await nextTick();
+    }
+    const { yc_ids, yx_ids, dd_ids } = getAssociatedPointIdsFromComponents(effectiveComponents.value, props.screens);
     const targetYc = yc_ids.length > 0 ? yc_ids : getAllPointIdsFromFacilities(scadaFacilities.value).yc_ids;
     const targetYx = yx_ids.length > 0 ? yx_ids : getAllPointIdsFromFacilities(scadaFacilities.value).yx_ids;
     const targetDd = dd_ids && dd_ids.length > 0 ? dd_ids : getAllPointIdsFromFacilities(scadaFacilities.value).dd_ids;
@@ -843,9 +890,19 @@ const handleWindowBlur = () => {
   isPanning.value = false;
 };
 
-// Exit Preview Handler (退出监控直接跳转编辑界面)
+// Exit Preview Handler (退出监控运行)
 const handleExitPreview = () => {
   emit('close');
+};
+
+// Exit Preview and Jump to Graphic Editor (右击菜单: 退出监控 / 跳转编辑界面)
+const handleExitToEditor = () => {
+  if (!isLoggedIn.value) {
+    loginNotice.value = '当前未登录，仅可查看监控预览与实时告警，请先登录后再打开图形编辑模块！';
+    showLoginModal.value = true;
+    return;
+  }
+  emit('exit:to-editor');
 };
 
 // Component click handler for screen jump & interaction actions (单机仅处理画面跳转与超链接，遥控遥调通过右键菜单执行)
@@ -870,8 +927,8 @@ const handlePreviewCompClick = (comp: ScreenComponent) => {
 const resolveComponentPointInfo = (comp: ScreenComponent) => {
   if (!comp) return null;
 
-  // 1. 明确排除按钮等交互控制组件与非测点组件
-  if (comp.type === 'ctrl-button') {
+  // 1. 明确排除按钮与多测点图表组件（图表使用内置 ECharts 悬浮浮标）
+  if (comp.type === 'ctrl-button' || comp.type === 'chart-realtime-curve' || comp.type === 'chart-realtime-bar') {
     return null;
   }
 
@@ -996,9 +1053,40 @@ const resolveComponentPointInfo = (comp: ScreenComponent) => {
   if (pCat === 'YC') {
     const num = getFastLiveYc(Number(pointId));
     displayValueText = `${typeof num === 'number' ? num.toFixed(2) : num}${unit ? ' ' + unit : ''}`;
+  } else if (pCat === 'DD') {
+    const num = getFastLiveDd(Number(pointId));
+    displayValueText = `${typeof num === 'number' ? num.toFixed(2) : num}${unit ? ' ' + unit : ''}`;
   } else if (pCat === 'YX') {
     const yxVal = getFastLiveYx(Number(pointId));
     displayValueText = yxVal === 1 ? '合闸' : (yxVal === 2 ? '故障' : '分闸');
+  } else if (pCat === 'YT') {
+    const verifId = Number(
+      mapping.targetVerificationPointId ||
+      mapping.targetYcPointId ||
+      action?.targetVerificationPointId ||
+      action?.targetPointId ||
+      pointDef?.point?.targetVerificationPointId ||
+      pointDef?.point?.targetYcPointId
+    );
+    if (!isNaN(verifId) && verifId > 0) {
+      const fbDef = findScadaPointDef(verifId);
+      const fbUnit = unit || fbDef.point?.unit || '';
+      const num = getFastLiveYc(verifId);
+      displayValueText = `${typeof num === 'number' ? num.toFixed(2) : num}${fbUnit ? ' ' + fbUnit : ''}`;
+    }
+  } else if (pCat === 'YK') {
+    const verifId = Number(
+      mapping.targetVerificationPointId ||
+      mapping.targetYxPointId ||
+      action?.targetVerificationPointId ||
+      action?.targetPointId ||
+      pointDef?.point?.targetVerificationPointId ||
+      pointDef?.point?.targetYxPointId
+    );
+    if (!isNaN(verifId) && verifId > 0) {
+      const yxVal = getFastLiveYx(verifId);
+      displayValueText = yxVal === 1 ? '合闸' : (yxVal === 2 ? '故障' : '分闸');
+    }
   }
 
   return {
@@ -1030,9 +1118,44 @@ const updateTooltipPosition = (e: MouseEvent) => {
   };
 };
 
+const resolveEffectiveTargetComponent = (e: MouseEvent, comp: ScreenComponent): ScreenComponent | null => {
+  if (!comp) return null;
+  if (comp.type !== 'metric-data-table' && comp.type !== 'metric-yx-board') return comp;
+
+  const cellEl = (e.target as HTMLElement | null)?.closest?.('[data-table-point-id]') as HTMLElement | null;
+  if (!cellEl) return null;
+
+  const pid = Number(cellEl.getAttribute('data-table-point-id'));
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+
+  const rawCat = (cellEl.getAttribute('data-table-point-category') || 'yc') as 'yc' | 'yx' | 'dd';
+  const ptName = cellEl.getAttribute('data-table-point-name') || '';
+
+  return {
+    ...comp,
+    type: rawCat === 'yx' ? 'ctrl-indicator' : (rawCat === 'dd' ? 'metric-counter' : 'metric-float'),
+    category: rawCat === 'yx' ? 'status' : 'metrics',
+    name: ptName || comp.name,
+    data: {
+      ...(comp.data || {}),
+      mapping: {
+        pointId: pid,
+        pointCategory: rawCat === 'yx' ? 'teleSignal' : (rawCat === 'dd' ? 'dd' : 'telemetry'),
+        pointName: ptName
+      }
+    },
+    customProps: {
+      ...(comp.customProps || {}),
+      pointId: pid,
+      category: rawCat
+    }
+  };
+};
+
 const handleCompMouseEnter = (e: MouseEvent, comp: ScreenComponent) => {
   clearTimeout(hoverTimer);
-  const info = resolveComponentPointInfo(comp);
+  const effectiveComp = resolveEffectiveTargetComponent(e, comp);
+  const info = effectiveComp ? resolveComponentPointInfo(effectiveComp) : null;
   if (!info) {
     hoverTooltip.value = null;
     return;
@@ -1050,7 +1173,24 @@ const handleCompMouseEnter = (e: MouseEvent, comp: ScreenComponent) => {
 let tooltipRaf: number | null = null;
 
 const handleCompMouseMove = (e: MouseEvent, comp: ScreenComponent) => {
-  if (!hoverTooltip.value || !hoverTooltip.value.visible) {
+  if (comp.type === 'metric-data-table' || comp.type === 'metric-yx-board') {
+    const effectiveComp = resolveEffectiveTargetComponent(e, comp);
+    const info = effectiveComp ? resolveComponentPointInfo(effectiveComp) : null;
+    if (!info) {
+      hoverTooltip.value = null;
+      return;
+    }
+    if (
+      !hoverTooltip.value ||
+      !hoverTooltip.value.visible ||
+      String(hoverTooltip.value.pointId) !== String(info.pointId) ||
+      hoverTooltip.value.pointType !== info.pointType
+    ) {
+      const pos = updateTooltipPosition(e);
+      hoverTooltip.value = { ...info, visible: true, x: pos.x, y: pos.y };
+      return;
+    }
+  } else if (!hoverTooltip.value || !hoverTooltip.value.visible) {
     const info = resolveComponentPointInfo(comp);
     if (!info) {
       hoverTooltip.value = null;
@@ -1085,14 +1225,15 @@ const handleCompMouseLeave = () => {
   hoverTooltip.value = null;
 };
 
-// 判断组件是否属于遥测组件 (具备遥测数据流、数值指标或映射了 YC 测点)
+// 判断组件是否属于遥测组件 (具备遥测数据流、数值指标或映射了 YC/YT反馈 测点)
 const isTelemetryComponent = (comp?: ScreenComponent | null, info?: any): boolean => {
   if (!comp) return false;
-  if (info?.pointType === 'YC') return true;
-  if (comp.type === 'metric-float' || comp.type === 'metric-flipper' || comp.type === 'metric-digital' || comp.type === 'metric-counter') return true;
+  if (comp.type === 'metric-data-table' || comp.type === 'metric-yx-board') return false;
+  if (info?.pointType === 'YC' || info?.pointType === 'YT') return true;
+  if (comp.type === 'metric-float' || comp.type === 'metric-digital' || comp.type === 'metric-counter') return true;
   if (comp.category === 'metrics' && !comp.type.includes('clock') && !comp.type.includes('date') && !comp.type.includes('time')) return true;
   const pCat = comp.data?.mapping?.pointCategory || (comp.customProps as any)?.category;
-  if (pCat === 'telemetry' || pCat === 'yc') return true;
+  if (pCat === 'telemetry' || pCat === 'yc' || pCat === 'teleRegulation' || pCat === 'yt') return true;
   return false;
 };
 
@@ -1106,51 +1247,58 @@ const handlePreviewContextMenu = (e: MouseEvent, comp?: ScreenComponent) => {
   let isTelemetry = false;
   let hierarchyText = '';
   let pointType = '';
+  let resolvedTargetComp: ScreenComponent | null = comp || null;
 
   if (comp) {
-    const info = resolveComponentPointInfo(comp);
+    const effectiveComp = resolveEffectiveTargetComponent(e, comp);
+    resolvedTargetComp = effectiveComp || comp;
+    const info = effectiveComp ? resolveComponentPointInfo(effectiveComp) : null;
     if (info) {
       hierarchyText = info.hierarchyText;
       pointType = info.pointType;
     }
 
-    const bound = isComponentBoundToControlOrRegulation(comp);
-    const act = comp.data?.action;
-    const mapping = comp.data?.mapping || {};
+    const bound = effectiveComp ? isComponentBoundToControlOrRegulation(effectiveComp) : { isBound: false, type: '' };
+    const act = resolvedTargetComp.data?.action;
+    const mapping = resolvedTargetComp.data?.mapping || {};
 
     // 严谨过滤：只有关联遥控的组件，右击菜单才能出现遥控
     hasControl = Boolean(
-      (bound.isBound && bound.type === 'yk') ||
-      mapping.pointCategory === 'teleControl' ||
-      mapping.pointCategory === 'yk' ||
-      mapping.yk_id ||
-      mapping.ykPointId ||
-      (act?.type === 'tele-control' && (act.yk_id || act.pointId))
+      effectiveComp && (
+        (bound.isBound && bound.type === 'yk') ||
+        mapping.pointCategory === 'teleControl' ||
+        mapping.pointCategory === 'yk' ||
+        mapping.yk_id ||
+        mapping.ykPointId ||
+        (act?.type === 'tele-control' && (act.yk_id || act.pointId))
+      )
     );
 
     // 严谨过滤：只有关联遥调的组件，右击菜单才能出现遥调
     hasRegulation = Boolean(
-      (bound.isBound && bound.type === 'yt') ||
-      mapping.pointCategory === 'teleRegulation' ||
-      mapping.pointCategory === 'yt' ||
-      mapping.yt_id ||
-      mapping.ytPointId ||
-      (act?.type === 'tele-regulation' && (act.yt_id || act.pointId))
+      effectiveComp && (
+        (bound.isBound && bound.type === 'yt') ||
+        mapping.pointCategory === 'teleRegulation' ||
+        mapping.pointCategory === 'yt' ||
+        mapping.yt_id ||
+        mapping.ytPointId ||
+        (act?.type === 'tele-regulation' && (act.yt_id || act.pointId))
+      )
     );
 
-    isTelemetry = isTelemetryComponent(comp, info);
+    isTelemetry = effectiveComp ? isTelemetryComponent(effectiveComp, info) : false;
   }
 
   const menuWidth = 288;
-  const menuHeight = (hasControl ? 45 : 0) + (hasRegulation ? 45 : 0) + (isTelemetry ? 45 : 0) + 195;
+  const menuHeight = (hasControl ? 45 : 0) + (hasRegulation ? 45 : 0) + (isTelemetry ? 88 : 0) + 195;
   const x = Math.min(window.innerWidth - menuWidth - 10, Math.max(10, e.clientX));
-  const y = Math.min(window.innerHeight - menuHeight - 10, Math.max(10, e.clientY));
+  const y = Math.min(window.innerHeight - menuHeight - 54, Math.max(10, e.clientY));
 
   contextMenu.value = {
     visible: true,
     x,
     y,
-    targetComponent: comp || null,
+    targetComponent: resolvedTargetComp,
     hasControl,
     hasRegulation,
     isTelemetry,
@@ -1213,6 +1361,21 @@ watch(
     clearTimeout(hoverTimer);
     invalidateAssociatedPointsCache();
     scheduleNextPoll(100);
+  }
+);
+
+watch(
+  () => props.reloadKey,
+  async (newVal, oldVal) => {
+    if (newVal !== oldVal && newVal !== undefined) {
+      localReloadGen.value++;
+      hoverTooltip.value = null;
+      contextMenu.value.visible = false;
+      clearTimeout(hoverTimer);
+      invalidateAssociatedPointsCache();
+      await nextTick();
+      triggerImmediateRealtimePoll();
+    }
   }
 );
 
@@ -1607,39 +1770,12 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- Right: 电站名称、音量与全屏/退出控制 (不放置清闪按钮) -->
+      <!-- Right: 电站名称 -->
       <div class="flex items-center gap-2 shrink-0">
         <!-- 电站/大屏名称标牌 (无卡片包裹，纯净文本) -->
-        <div class="text-slate-800 font-medium text-[14px] tracking-wide truncate max-w-[200px] pl-1 pr-3 border-r border-[#cfc5b0]">
+        <div class="text-slate-800 font-medium text-[14px] tracking-wide truncate max-w-[200px] px-1">
           {{ effectiveScreen.name || '监控运行' }}
         </div>
-
-        <!-- 声音告警静音切换 -->
-        <button
-          @click="isMuted = !isMuted"
-          class="p-1.5 rounded hover:bg-[#e4dcce] text-slate-600 hover:text-slate-900 cursor-pointer transition-colors"
-          :title="isMuted ? '取消静音' : '告警静音'"
-        >
-          <component :is="isMuted ? VolumeX : Volume2" class="w-4.5 h-4.5 text-slate-600" />
-        </button>
-
-        <!-- 全屏切换 -->
-        <button
-          @click="toggleBrowserFullscreen"
-          class="p-1.5 rounded hover:bg-[#e4dcce] text-slate-600 hover:text-sky-700 transition-colors cursor-pointer"
-          title="全屏切换 (F11)"
-        >
-          <component :is="isBrowserFullscreen ? Minimize : Maximize" class="w-4.5 h-4.5" />
-        </button>
-
-        <!-- 退出监控运行 (单图标无卡片包裹) -->
-        <button
-          @click="handleExitPreview"
-          class="p-1.5 rounded hover:bg-rose-50 text-slate-600 hover:text-rose-600 transition-colors cursor-pointer"
-          title="退出监控运行"
-        >
-          <LogOut class="w-4.5 h-4.5 text-rose-500" />
-        </button>
       </div>
     </header>
 
@@ -1730,62 +1866,67 @@ onBeforeUnmount(() => {
         @mouseup="handleViewportMouseUp"
         @mouseleave="handleViewportMouseLeave"
       >
-        <!-- 外层定寸包裹容器：严格等于裁剪放大后的尺寸，保证水平居中与上对齐，支持平移 panOffset -->
+        <!-- 外层定寸包裹容器：仅在主动拖拽平移时才应用 translate，避免创建多余离屏缓存层 -->
         <div
-          class="relative shrink-0 transition-transform duration-75 ease-out"
+          class="relative shrink-0"
           :style="{
             width: `${Math.round(contentBoundingBox.width * fitScale)}px`,
             height: `${Math.round(contentBoundingBox.height * fitScale)}px`,
-            transform: `translate(${panOffset.x}px, ${panOffset.y}px)`
+            transform: (panOffset.x !== 0 || panOffset.y !== 0) ? `translate(${Math.round(panOffset.x)}px, ${Math.round(panOffset.y)}px)` : undefined
           }"
         >
-          <!-- 内部定点缩放层：等比例严格放大，彻底消除拉伸失真 -->
+          <!-- 内部原生排版缩放层：使用 Blink 原生 zoom 替代 transform: scale()，在光栅化前按最终物理像素重排字体/表格边框/SVG，彻底杜绝双线性缩放发虚 -->
           <div
             class="absolute top-0 left-0 origin-top-left"
             :style="{
               width: `${contentBoundingBox.width}px`,
               height: `${contentBoundingBox.height}px`,
-              transform: `scale(${fitScale})`,
+              zoom: Math.abs(fitScale - 1) > 0.002 ? fitScale : undefined,
               backgroundColor: effectiveScreen.backgroundColor || '#080f1e',
               backgroundImage: effectiveScreen.backgroundImage ? `url(${effectiveScreen.backgroundImage})` : undefined,
               backgroundSize: 'cover',
               backgroundPosition: 'center'
             }"
           >
-            <!-- 逐图元精准渲染 (按 contentBoundingBox.minX, minY 平移对齐) -->
-            <div
-              v-for="comp in effectiveComponents"
-              :key="comp.id"
-              class="absolute scada-comp-item transition-all duration-100"
-              :class="{
-                'opacity-0 pointer-events-none': comp.visible === false,
-                'cursor-pointer': !isCtrlPressed && comp.data?.action && comp.data.action.type !== 'none',
-                'cursor-grab': isCtrlPressed && !isPanning,
-                'cursor-grabbing': isPanning,
-                'scada-yx-flashing': isCompFlashing(comp)
-              }"
-              :style="{
-                left: `${(comp.x || 0) - contentBoundingBox.minX}px`,
-                top: `${(comp.y || 0) - contentBoundingBox.minY}px`,
-                width: `${comp.width}px`,
-                height: `${comp.height}px`,
-                transform: comp.rotation ? `rotate(${comp.rotation}deg)` : undefined,
-                zIndex: comp.zIndex || 1,
-                contain: comp.type.startsWith('draw-') || comp.category === 'basic' || comp.category === 'drawing' ? 'none' : 'layout style'
-              }"
-              @mousedown="handleCompMouseDown($event)"
-              @click="handleCompClick($event, comp)"
-              @mouseenter="handleCompMouseEnter($event, comp)"
-              @mousemove="handleCompMouseMove($event, comp)"
-              @mouseleave="handleCompMouseLeave"
-              @contextmenu.stop="handlePreviewContextMenu($event, comp)"
-            >
-              <WidgetRenderer
-                :component="comp"
-                :datasets="datasets"
-                :preview-mode="true"
-                @jump:screen="emit('switch:screen', $event)"
-              />
+            <!-- 逐图元精准渲染 (按 contentBoundingBox.minX, minY 平移对齐，reloadKey 变更时整层彻底卸载重建所有图元) -->
+            <div :key="effectiveReloadKey" class="absolute inset-0">
+              <div
+                v-for="comp in effectiveComponents"
+                :key="`${effectiveReloadKey}-${comp.id}`"
+                class="absolute scada-comp-item"
+                :class="{
+                  'transition-all duration-100': comp.type !== 'chart-realtime-curve' && comp.type !== 'chart-realtime-bar',
+                  'opacity-0 pointer-events-none': comp.visible === false,
+                  'cursor-pointer': !isCtrlPressed && comp.data?.action && comp.data.action.type !== 'none',
+                  'cursor-grab': isCtrlPressed && !isPanning,
+                  'cursor-grabbing': isPanning,
+                  'scada-yx-flashing': isCompFlashing(comp)
+                }"
+                :style="{
+                  left: `${(comp.x || 0) - contentBoundingBox.minX}px`,
+                  top: `${(comp.y || 0) - contentBoundingBox.minY}px`,
+                  width: `${comp.width}px`,
+                  height: `${comp.height}px`,
+                  transform: comp.rotation ? `rotate(${comp.rotation}deg)` : undefined,
+                  zIndex: comp.zIndex || 1,
+                  contain: comp.type.startsWith('draw-') || comp.type.startsWith('chart-') || comp.category === 'basic' || comp.category === 'drawing' ? 'none' : 'layout style'
+                }"
+                @mousedown="handleCompMouseDown($event)"
+                @click="handleCompClick($event, comp)"
+                @mouseenter="handleCompMouseEnter($event, comp)"
+                @mousemove="handleCompMouseMove($event, comp)"
+                @mouseleave="handleCompMouseLeave"
+                @contextmenu.stop="handlePreviewContextMenu($event, comp)"
+              >
+                <WidgetRenderer
+                  :component="comp"
+                  :datasets="datasets"
+                  :preview-mode="true"
+                  :canvas-scale="1"
+                  :preview-zoom="Math.abs(fitScale - 1) > 0.002 ? fitScale : 1"
+                  @jump:screen="emit('switch:screen', $event)"
+                />
+              </div>
             </div>
           </div>
         </div>
@@ -1820,16 +1961,13 @@ onBeforeUnmount(() => {
         <!-- 右键操作菜单 (凝思工控米白风格，纯黑清晰字体与天蓝高亮) -->
         <div
           v-if="contextMenu.visible"
+          @mousedown.stop
           @click.stop
           @contextmenu.stop.prevent
-          class="fixed z-50 bg-[#f2eee3] border-2 border-[#8c826d] rounded-md shadow-[0_8px_30px_rgba(0,0,0,0.35)] p-1.5 w-72 max-h-[calc(100vh-20px)] overflow-y-auto text-xs font-sans divide-y divide-[#cfc5b0] text-black"
+          class="scada-context-menu fixed z-50 bg-[#f2eee3] border-2 border-[#8c826d] rounded-md shadow-[0_8px_30px_rgba(0,0,0,0.35)] p-1.5 w-72 max-h-[calc(100vh-20px)] overflow-y-auto text-[13px] divide-y divide-[#cfc5b0] text-black"
           :style="{
             left: `${Math.round(contextMenu.x)}px`,
-            top: `${Math.round(contextMenu.y)}px`,
-            WebkitFontSmoothing: 'antialiased',
-            MozOsxFontSmoothing: 'grayscale',
-            textRendering: 'geometricPrecision',
-            transform: 'translateZ(0)'
+            top: `${Math.round(contextMenu.y)}px`
           }"
         >
 
@@ -1841,8 +1979,18 @@ onBeforeUnmount(() => {
               @click="openRealtimeCurve(contextMenu.targetComponent)"
               class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
             >
-              <TrendingUp class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-extrabold tracking-wide text-xs">实时曲线</span>
+              <TrendingUp class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">实时曲线</span>
+            </button>
+
+            <!-- 遥测组件历史曲线 (按天查看：今日/昨日/自选日期) -->
+            <button
+              v-if="contextMenu.isTelemetry"
+              @click="openHistoryCurve(contextMenu.targetComponent)"
+              class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
+            >
+              <LineChart class="w-4 h-4 text-indigo-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">历史曲线</span>
             </button>
 
             <!-- 执行遥控 (YK) - 严格仅在组件关联了遥控时出现 -->
@@ -1851,8 +1999,8 @@ onBeforeUnmount(() => {
               @click="executeContextMenuControl('control')"
               class="w-full text-left px-2.5 py-1.5 rounded text-amber-900 hover:bg-sky-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
             >
-              <Radio class="w-4 h-4 text-amber-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-extrabold tracking-wide text-xs">执行工业遥控 (YK)</span>
+              <Radio class="w-4 h-4 text-amber-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">执行工业遥控 (YK)</span>
             </button>
 
             <!-- 执行遥调 (YT) - 严格仅在组件关联了遥调时出现 -->
@@ -1861,8 +2009,8 @@ onBeforeUnmount(() => {
               @click="executeContextMenuControl('regulation')"
               class="w-full text-left px-2.5 py-1.5 rounded text-sky-900 hover:bg-sky-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
             >
-              <SlidersHorizontal class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-extrabold tracking-wide text-xs">执行工业遥调 (YT)</span>
+              <SlidersHorizontal class="w-4 h-4 text-sky-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">执行工业遥调 (YT)</span>
             </button>
           </div>
 
@@ -1873,8 +2021,8 @@ onBeforeUnmount(() => {
               @click="handleClearScreenFlash"
               class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
             >
-              <Sparkles class="w-4 h-4 text-amber-600 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">画面清闪</span>
+              <Sparkles class="w-4 h-4 text-amber-600 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">画面清闪</span>
             </button>
 
             <!-- 全部清闪 -->
@@ -1882,19 +2030,19 @@ onBeforeUnmount(() => {
               @click="handleClearAllFlash"
               class="w-full text-left px-2.5 py-1.5 rounded text-black hover:bg-sky-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
             >
-              <RefreshCw class="w-4 h-4 text-amber-600 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">全部清闪</span>
+              <RefreshCw class="w-4 h-4 text-amber-600 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">全部清闪</span>
             </button>
           </div>
 
           <!-- 退出监控直接跳转编辑界面 -->
           <div class="pt-1">
             <button
-              @click="handleExitPreview(); closeContextMenu();"
+              @click.stop="closeContextMenu(); handleExitToEditor();"
               class="w-full text-left px-2.5 py-1.5 rounded text-rose-800 hover:bg-rose-700 hover:text-white cursor-pointer flex items-center gap-2 group transition-colors"
             >
-              <Edit3 class="w-4 h-4 text-rose-700 group-hover:text-white stroke-[2.2]" />
-              <span class="font-bold tracking-wide text-xs">退出监控 / 跳转编辑界面</span>
+              <Edit3 class="w-4 h-4 text-rose-700 group-hover:text-white stroke-[2]" />
+              <span class="font-medium text-[13px]">退出监控 / 跳转编辑界面</span>
             </button>
           </div>
         </div>
@@ -2032,10 +2180,10 @@ onBeforeUnmount(() => {
           <button
             @click="showLoginModal = true"
             class="flex items-center gap-1.5 text-slate-800 hover:text-sky-700 font-mono transition-colors cursor-pointer text-[13px]"
-            :title="`当前账号: ${currentUser.name}`"
+            :title="isLoggedIn ? `当前账号: ${currentUser.name}` : '当前未登录 (点击登录)'"
           >
             <User class="w-4 h-4 text-slate-600 shrink-0 stroke-[1.8]" />
-            <span>{{ currentUser.name }}</span>
+            <span>{{ isLoggedIn ? currentUser.name : '未登录' }}</span>
           </button>
 
           <!-- 安全天数 (图标/卡片/背景色全部删掉，只留纯文本) -->
@@ -2080,7 +2228,7 @@ onBeforeUnmount(() => {
       :initialPointId="controlInitialPointId"
       :initialTargetVerificationPointId="controlInitialTargetVerificationPointId"
       @close="showTeleControlModal = false"
-      @success="() => { showTeleControlModal = false; scadaLiveTick++; }"
+      @success="() => { showTeleControlModal = false; triggerImmediateRealtimePoll(); }"
     />
 
     <!-- 4.4 工业遥调操作弹窗 (YT) -->
@@ -2091,7 +2239,7 @@ onBeforeUnmount(() => {
       :initialPointId="controlInitialPointId"
       :initialTargetVerificationPointId="controlInitialTargetVerificationPointId"
       @close="showTeleRegulationModal = false"
-      @success="() => { showTeleRegulationModal = false; scadaLiveTick++; }"
+      @success="() => { showTeleRegulationModal = false; triggerImmediateRealtimePoll(); }"
     />
 
     <!-- 4.5 遥测组件实时曲线弹窗 (用户要求：黑底、大字体、1s一点、最新10min数据、支持启动暂停清空、简洁无冗余) -->
@@ -2101,6 +2249,15 @@ onBeforeUnmount(() => {
       :component="realtimeCurveTargetComp"
       :datasets="datasets"
       @close="showRealtimeCurveModal = false; realtimeCurveTargetComp = null;"
+    />
+
+    <!-- 4.6 遥测组件单点日历史曲线弹窗 (今日/昨日/自选某天，黑底高对比风格与实时曲线一致，打开拉取一次无轮询) -->
+    <ScadaHistoryCurveModal
+      v-if="showHistoryCurveModal && historyCurveTargetComp"
+      :key="historyCurveTargetComp.id"
+      :visible="showHistoryCurveModal"
+      :component="historyCurveTargetComp"
+      @close="showHistoryCurveModal = false; historyCurveTargetComp = null;"
     />
   </div>
 </template>

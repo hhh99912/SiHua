@@ -32,6 +32,13 @@ import {
   saveBaseConfig
 } from './scadaCfgStorage';
 import {
+  ensureReportDirectory,
+  loadAllReportsFromDisk,
+  saveOneReportToDisk,
+  renameReportOnDisk,
+  deleteReportFromDisk
+} from './scadaReportStorage';
+import {
   handleGetScadaConfig,
   handleGetScadaRealtime,
   handlePostScadaYk,
@@ -45,6 +52,8 @@ import {
   handleGetScadaWarnTreeMeta,
   handlePostScadaWarnHistory,
   handleGetScadaWarnReport,
+  handlePostScadaHistorySample,
+  handlePostScadaAlterPointName,
   startMockAlarmGenerator
 } from './scadaMockBackend';
 
@@ -91,6 +100,7 @@ export function scadaScreensPlugin(): Plugin {
       ensureCellDirectory();
       ensureDataDirectory();
       ensureCfgDirectory();
+      ensureReportDirectory();
       startMockAlarmGenerator();
       registerEndpoints(server.middlewares);
     },
@@ -100,6 +110,7 @@ export function scadaScreensPlugin(): Plugin {
       ensureCellDirectory();
       ensureDataDirectory();
       ensureCfgDirectory();
+      ensureReportDirectory();
       startMockAlarmGenerator();
       registerEndpoints(server.middlewares);
     }
@@ -110,15 +121,16 @@ function registerEndpoints(middlewares: any) {
   middlewares.use(async (req: any, res: any, next: any) => {
     const url = req.url || '';
 
-    // 拦截 /api/screens、/api/templates (/api/models)、/api/cells、/api/data、/api/cfg 与 /api/scada 前缀的请求
+    // 拦截 /api/screens、/api/templates (/api/models)、/api/cells、/api/data、/api/cfg、/api/reports 与 /api/scada 前缀的请求
     const isScreensApi = url.startsWith('/api/screens');
     const isTemplatesApi = url.startsWith('/api/templates') || url.startsWith('/api/models');
     const isCellsApi = url.startsWith('/api/cells');
     const isDataApi = url.startsWith('/api/data') || url.startsWith('/api/datasets');
     const isScadaApi = url.startsWith('/api/scada');
     const isCfgApi = url.startsWith('/api/cfg') || url.startsWith('/api/config');
+    const isReportsApi = url.startsWith('/api/reports');
 
-    if (!isScreensApi && !isTemplatesApi && !isCellsApi && !isDataApi && !isScadaApi && !isCfgApi) {
+    if (!isScreensApi && !isTemplatesApi && !isCellsApi && !isDataApi && !isScadaApi && !isCfgApi && !isReportsApi) {
       return next();
     }
 
@@ -220,6 +232,20 @@ function registerEndpoints(middlewares: any) {
           return sendJson(res, 200, result);
         }
 
+        // 13. POST /api/scada/history/sample - 历史测点采样 / 曲线查询
+        if (method === 'POST' && pathname === '/api/scada/history/sample') {
+          const body = await parseJsonBody(req);
+          const result = handlePostScadaHistorySample(body);
+          return sendJson(res, result.code || 200, result);
+        }
+
+        // 14. POST /api/scada/alterPointName - 批量修改设备测点名称
+        if (method === 'POST' && pathname === '/api/scada/alterPointName') {
+          const body = await parseJsonBody(req);
+          const result = handlePostScadaAlterPointName(body);
+          return sendJson(res, result.code || 200, result);
+        }
+
         return sendJson(res, 404, { code: 404, msg: `未找到 SCADA 接口: ${method} ${pathname}` });
       }
 
@@ -239,6 +265,47 @@ function registerEndpoints(middlewares: any) {
         }
 
         return sendJson(res, 404, { success: false, error: `未找到配置接口: ${method} ${pathname}` });
+      }
+
+      // ==================== 自由报表 JSON API 路由 (存储在 report/ 目录，与 graph 同级) ====================
+      if (isReportsApi) {
+        if (method === 'GET' && (pathname === '/api/reports' || pathname === '/api/reports/' || pathname === '/api/reports/load-all')) {
+          const result = loadAllReportsFromDisk();
+          return sendJson(res, 200, result);
+        }
+
+        if (method === 'POST' && (pathname === '/api/reports/save-one' || pathname === '/api/reports')) {
+          const body = await parseJsonBody(req);
+          const reportObj = body?.report || body;
+          if (!reportObj || !reportObj.name) {
+            return sendJson(res, 400, { success: false, error: '报表数据及名称不能为空' });
+          }
+          const result = saveOneReportToDisk(reportObj, body?.oldName);
+          return sendJson(res, 200, result);
+        }
+
+        if (method === 'POST' && pathname === '/api/reports/rename') {
+          const body = await parseJsonBody(req);
+          const result = renameReportOnDisk(body?.oldName, body?.newName);
+          return sendJson(res, 200, result);
+        }
+
+        if (method === 'DELETE') {
+          let nameToDelete = parsedUrl.searchParams.get('name') || '';
+          if (!nameToDelete) {
+            const parts = pathname.split('/');
+            if (parts.length >= 4) {
+              nameToDelete = decodeURIComponent(parts[3]);
+            }
+          }
+          if (!nameToDelete) {
+            return sendJson(res, 400, { success: false, error: '未指定要删除的报表名称' });
+          }
+          const result = deleteReportFromDisk(nameToDelete);
+          return sendJson(res, 200, result);
+        }
+
+        return sendJson(res, 404, { success: false, error: `未找到报表接口: ${method} ${pathname}` });
       }
 
       // ==================== 数据集与点表 API 路由 (存储在 data/ 目录) ====================

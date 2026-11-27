@@ -79,6 +79,15 @@ const apiBridge = {
       ipcRenderer.invoke('screens:set-index-screen', safePojo(payload)),
     openDir: () => ipcRenderer.invoke('screens:open-dir')
   },
+  reports: {
+    loadAll: () => ipcRenderer.invoke('reports:load-all'),
+    saveOne: (payload: { report: any; oldName?: string }) =>
+      ipcRenderer.invoke('reports:save-one', safePojo(payload)),
+    rename: (payload: { oldName: string; newName: string }) =>
+      ipcRenderer.invoke('reports:rename', safePojo(payload)),
+    deleteOne: (name: string) => ipcRenderer.invoke('reports:delete-one', String(name)),
+    openDir: () => ipcRenderer.invoke('reports:open-dir')
+  },
   models: {
     loadAll: () => ipcRenderer.invoke('models:load-all'),
     saveOne: (payload: any) => ipcRenderer.invoke('models:save-one', safePojo(payload)),

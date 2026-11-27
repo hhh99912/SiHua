@@ -7,6 +7,7 @@ import FluidTank from './FluidTank.vue';
 import PipeFlow from './PipeFlow.vue';
 import DigitalCounter from './DigitalCounter.vue';
 import FloatMetric from './FloatMetric.vue';
+import DataTableWidget from './DataTableWidget.vue';
 import CustomSvgWidget from './CustomSvgWidget.vue';
 import CustomHtmlWidget from './CustomHtmlWidget.vue';
 import StatusMatrix from './StatusMatrix.vue';
@@ -31,10 +32,14 @@ interface Props {
   component: ScreenComponent;
   datasets?: DatasetItem[];
   previewMode?: boolean;
+  canvasScale?: number;
+  previewZoom?: number;
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  previewMode: false
+  previewMode: false,
+  canvasScale: 1,
+  previewZoom: 1
 });
 const emit = defineEmits<{
   (e: 'jump:screen', screenId: string): void;
@@ -47,6 +52,13 @@ const isLineType = computed(() => isLineComponent(compType.value));
 const isVectorShape = computed(() => {
   const t = compType.value;
   return t.startsWith('draw-') || compCategory.value === 'basic' || compCategory.value === 'drawing';
+});
+
+const compOpacity = computed(() => {
+  const raw = props.component?.style?.opacity ?? props.component?.customProps?.opacity;
+  if (raw === undefined || raw === null || raw === '') return 1;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
 });
 
 const shouldOverflowVisible = computed(() => {
@@ -66,6 +78,7 @@ const shouldOverflowVisible = computed(() => {
     v-if="component" 
     class="w-full h-full relative pointer-events-none"
     :class="{ 'overflow-visible': shouldOverflowVisible, 'overflow-hidden': !shouldOverflowVisible }"
+    :style="{ opacity: compOpacity }"
   >
     <!-- 1. Float Metric Fast Route (Most Common SCADA Component - 400+ points fast-path) -->
     <FloatMetric 
@@ -113,7 +126,7 @@ const shouldOverflowVisible = computed(() => {
 
     <!-- 6. Status Indicator / Signal LED Light (0: 停止/分闸, 1: 运行/合闸, 2: 故障/告警) -->
     <StatusIndicator
-      v-else-if="compType === 'ctrl-indicator' || (compCategory === 'status' && compType !== 'ind-matrix')"
+      v-else-if="compType === 'ctrl-indicator' || (compCategory === 'status' && compType !== 'ind-matrix' && compType !== 'metric-yx-board')"
       :component="component"
       :datasets="datasets"
       :preview-mode="previewMode"
@@ -127,12 +140,15 @@ const shouldOverflowVisible = computed(() => {
       :preview-mode="previewMode"
     />
 
-    <!-- 7.5 SCADA Realtime Multi-Point Curve & Bar Charts (工业级高对比零动画) -->
+    <!-- 7.5 SCADA Realtime Multi-Point Curve & Bar Charts (工业级高对比零动画，显式开启鼠标事件以支持悬浮提示) -->
     <RealtimeChartWidget
       v-else-if="compType === 'chart-realtime-curve' || compType === 'chart-realtime-bar'"
       :component="component"
       :datasets="datasets"
       :preview-mode="previewMode"
+      :canvas-scale="canvasScale"
+      :preview-zoom="previewZoom"
+      :class="previewMode ? 'pointer-events-auto' : 'pointer-events-none'"
     />
 
     <!-- 8. ECharts Visualizations -->
@@ -141,6 +157,7 @@ const shouldOverflowVisible = computed(() => {
       :component="component"
       :datasets="datasets"
       :preview-mode="previewMode"
+      class="pointer-events-auto"
     />
 
     <!-- 9. Electrical Power Primary System Symbols -->
@@ -185,8 +202,14 @@ const shouldOverflowVisible = computed(() => {
 
     <!-- 10. Metrics & Digital Displays & Time Clocks -->
     <div v-else-if="compCategory === 'metrics' || compType.startsWith('metric-')" class="w-full h-full">
+      <DataTableWidget
+        v-if="compType === 'metric-data-table' || compType === 'metric-yx-board'"
+        :component="component"
+        :datasets="datasets"
+        :preview-mode="previewMode"
+      />
       <TimeClockWidget
-        v-if="compType === 'metric-clock' || compType === 'metric-time-banner' || compType === 'metric-clock-analog' || compType === 'metric-countdown'"
+        v-else-if="compType === 'metric-clock' || compType === 'metric-time-banner' || compType === 'metric-clock-analog'"
         :component="component"
         :datasets="datasets"
         :preview-mode="previewMode"

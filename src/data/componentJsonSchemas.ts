@@ -77,10 +77,10 @@ export const COMPONENT_JSON_SCHEMAS: Record<string, ComponentJsonSchemaInfo> = {
     }
   },
 
-  // 4. 折线图 / 面积图 (支持自定义 JSON 时序多曲线)
-  'chart-line': {
-    typeKey: 'chart-line',
-    title: '折线/时序曲线图 (自定义 JSON)',
+  // 4. 今日曲线 (支持自定义 JSON 时序多曲线)
+  'chart-realtime-curve': {
+    typeKey: 'chart-realtime-curve',
+    title: '今日曲线 (自定义 JSON)',
     category: 'charts',
     description: '图表曲线类组件支持完整自定义 JSON 契约：包含 X 轴时序刻度与多系列曲线数据。',
     fields: [
@@ -133,10 +133,10 @@ export const COMPONENT_JSON_SCHEMAS: Record<string, ComponentJsonSchemaInfo> = {
     ]
   },
 
-  // 5. 柱状图 (支持自定义 JSON 柱状分布)
-  'chart-bar': {
-    typeKey: 'chart-bar',
-    title: '柱状图 (自定义 JSON)',
+  // 5. 实时柱状图 (支持自定义 JSON 柱状分布)
+  'chart-realtime-bar': {
+    typeKey: 'chart-realtime-bar',
+    title: '实时柱状图 (自定义 JSON)',
     category: 'charts',
     description: '柱状图组件支持自定义 JSON 契约：包含分类项与数值系列。',
     fields: [
@@ -169,36 +169,6 @@ export const COMPONENT_JSON_SCHEMAS: Record<string, ComponentJsonSchemaInfo> = {
     ]
   },
 
-  // 6. 饼图 / 环形图 (支持自定义 JSON 占比分布)
-  'chart-pie': {
-    typeKey: 'chart-pie',
-    title: '饼图/环形图 (自定义 JSON)',
-    category: 'charts',
-    description: '饼图/环形图组件支持自定义 JSON 契约：各扇区分类项与数值。',
-    fields: [
-      { field: 'items', type: 'Array<{ name: string, value: number, unit?: string, color?: string }>', description: '各扇区分类项阵列', required: true, sample: [{ name: '光伏发电', value: 280, unit: 'MW' }] }
-    ],
-    defaultPayload: [
-      { name: "光伏发电", value: 280, unit: "MW", color: "#eab308" },
-      { name: "风力发电", value: 240, unit: "MW", color: "#06b6d4" },
-      { name: "火电调峰", value: 180, unit: "MW", color: "#f97316" },
-      { name: "储能放电", value: 100, unit: "MW", color: "#10b981" }
-    ],
-    standardTemplates: [
-      {
-        id: 'pie-energy-mix',
-        name: '🍩 清洁能源供给占比',
-        description: '光伏、风电、储能多源供电结构',
-        payload: [
-          { name: "光伏发电", value: 350, unit: "kW", color: "#eab308" },
-          { name: "风力发电", value: 250, unit: "kW", color: "#00f2ff" },
-          { name: "电网受电", value: 200, unit: "kW", color: "#3b82f6" },
-          { name: "储能支撑", value: 120, unit: "kW", color: "#10b981" }
-        ]
-      }
-    ]
-  },
-
   // 7. 通用图元 (标准契约)
   'generic': {
     typeKey: 'generic',
@@ -220,14 +190,14 @@ export const COMPONENT_JSON_SCHEMAS: Record<string, ComponentJsonSchemaInfo> = {
  * 根据图元类型或分类获取最匹配的 JSON Schema 规范定义
  */
 export function getComponentSchemaInfo(type: string, category: ComponentCategory): ComponentJsonSchemaInfo {
-  if (type === 'chart-line' || type === 'chart-realtime-curve') {
-    return COMPONENT_JSON_SCHEMAS['chart-line'];
+  if (type === 'chart-realtime-curve') {
+    return COMPONENT_JSON_SCHEMAS['chart-realtime-curve'];
   }
-  if (type === 'chart-bar' || type === 'chart-realtime-bar') {
-    return COMPONENT_JSON_SCHEMAS['chart-bar'];
+  if (type === 'chart-realtime-bar') {
+    return COMPONENT_JSON_SCHEMAS['chart-realtime-bar'];
   }
-  if (type === 'chart-pie' || type === 'chart-gauge' || type === 'chart-radar') {
-    return COMPONENT_JSON_SCHEMAS['chart-pie'];
+  if (type === 'chart-radar') {
+    return COMPONENT_JSON_SCHEMAS['chart-realtime-curve'];
   }
   if (category === 'status' || type === 'ctrl-indicator' || type.startsWith('elec-')) {
     return COMPONENT_JSON_SCHEMAS['status'];
@@ -337,7 +307,7 @@ export function generate24hWaveformPayload(): any {
  * 生成随机仿真数据并注入 (遥测/遥信/自定义图元输出浮点数/数值 value 和 0/1 quality)
  */
 export function generateRandomSimulationData(type: string, category: ComponentCategory, currentJson: any): any {
-  if (type === 'chart-line' || type === 'chart-bar' || type === 'chart-pie') {
+  if (type === 'chart-realtime-curve' || type === 'chart-realtime-bar' || type === 'chart-radar') {
     return generate24hWaveformPayload();
   }
 

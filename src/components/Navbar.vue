@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, computed } from 'vue';
+import { ref, watch, onMounted, onBeforeUnmount, computed } from 'vue';
 import {
   Monitor,
   Play,
@@ -71,9 +71,6 @@ import {
   Network,
   PenTool,
   Ruler as RulerIcon,
-  Minus,
-  Copy,
-  X,
   Power,
   LineChart,
   History,
@@ -104,6 +101,7 @@ interface Props {
     stroke: string;
     fill: string;
     fillOpacity?: number;
+    opacity?: number;
     strokeWidth: number;
     lineStyle: 'solid' | 'dashed' | 'dotted';
     fontSize: number;
@@ -128,6 +126,7 @@ const props = withDefaults(defineProps<Props>(), {
     stroke: '#00f2ff',
     fill: 'transparent',
     fillOpacity: 1,
+    opacity: 1,
     strokeWidth: 2,
     lineStyle: 'solid',
     fontSize: 14,
@@ -176,7 +175,7 @@ const emit = defineEmits<{
   (e: 'close:window'): void;
   (e: 'exit:app'): void;
   (e: 'update:drawing-style', payload: {
-    key: 'stroke' | 'fill' | 'fillOpacity' | 'strokeWidth' | 'lineStyle' | 'fontSize' | 'fontWeight';
+    key: 'stroke' | 'fill' | 'fillOpacity' | 'opacity' | 'strokeWidth' | 'lineStyle' | 'fontSize' | 'fontWeight';
     value: any;
   }): void;
 }>();
@@ -253,12 +252,21 @@ const handleGlobalClick = (e: MouseEvent) => {
   if (!target.closest('.prs-menu-container')) {
     closeMenus();
   }
+  if (!target.closest('.navbar-fontsize-combo')) {
+    showFontSizeDropdown.value = false;
+  }
+  if (!target.closest('.navbar-opacity-combo')) {
+    showOpacityDropdown.value = false;
+  }
 };
 
 const handleKeydown = (e: KeyboardEvent) => {
   if (e.key === 'F11') {
     e.preventDefault();
     handleFullscreenToggle();
+  } else if (e.key === 'Escape') {
+    showFontSizeDropdown.value = false;
+    showOpacityDropdown.value = false;
   }
 };
 
@@ -301,6 +309,7 @@ const activeDrawingStyle = computed(() => {
       stroke: st.stroke || st.borderColor || props.drawingPreset?.stroke || '#00f2ff',
       fill: st.fill || st.bgColor || props.drawingPreset?.fill || 'transparent',
       fillOpacity: st.fillOpacity !== undefined ? Number(st.fillOpacity) : (props.drawingPreset?.fillOpacity !== undefined ? Number(props.drawingPreset.fillOpacity) : 1),
+      opacity: st.opacity !== undefined ? Number(st.opacity) : (props.drawingPreset?.opacity !== undefined ? Number(props.drawingPreset.opacity) : 1),
       strokeWidth: typeof st.strokeWidth === 'number' ? st.strokeWidth : (typeof st.borderWidth === 'number' ? st.borderWidth : (props.drawingPreset?.strokeWidth || 2)),
       lineStyle: (st.lineStyle as 'solid' | 'dashed' | 'dotted') || props.drawingPreset?.lineStyle || 'solid',
       fontSize: typeof st.fontSize === 'number' && st.fontSize > 0 ? st.fontSize : (props.drawingPreset?.fontSize || 14),
@@ -311,6 +320,7 @@ const activeDrawingStyle = computed(() => {
     stroke: props.drawingPreset?.stroke || '#00f2ff',
     fill: props.drawingPreset?.fill || 'transparent',
     fillOpacity: props.drawingPreset?.fillOpacity !== undefined ? Number(props.drawingPreset.fillOpacity) : 1,
+    opacity: props.drawingPreset?.opacity !== undefined ? Number(props.drawingPreset.opacity) : 1,
     strokeWidth: props.drawingPreset?.strokeWidth || 2,
     lineStyle: props.drawingPreset?.lineStyle || 'solid',
     fontSize: props.drawingPreset?.fontSize || 14,
@@ -318,8 +328,92 @@ const activeDrawingStyle = computed(() => {
   };
 });
 
-const handleStyleChange = (key: 'stroke' | 'fill' | 'fillOpacity' | 'strokeWidth' | 'lineStyle' | 'fontSize' | 'fontWeight', value: any) => {
+const handleStyleChange = (key: 'stroke' | 'fill' | 'fillOpacity' | 'opacity' | 'strokeWidth' | 'lineStyle' | 'fontSize' | 'fontWeight', value: any) => {
   emit('update:drawing-style', { key, value });
+};
+
+// 顶部字号手动输入 + 快捷下拉预设
+const fontSizePresets = [8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 26, 28, 32, 36, 42, 48, 56, 64, 72, 96, 120];
+const fontSizeInput = ref<number>(activeDrawingStyle.value.fontSize);
+const showFontSizeDropdown = ref(false);
+const fontSizeComboRef = ref<HTMLElement | null>(null);
+const fontSizeDropdownPos = ref({ top: 0, left: 0 });
+
+watch(() => activeDrawingStyle.value.fontSize, (val) => {
+  fontSizeInput.value = val;
+});
+
+const commitFontSizeInput = (rawVal?: any) => {
+  const num = Number(rawVal !== undefined ? rawVal : fontSizeInput.value);
+  if (!Number.isFinite(num)) {
+    fontSizeInput.value = activeDrawingStyle.value.fontSize;
+    return;
+  }
+  const clamped = Math.max(6, Math.min(300, Math.round(num)));
+  fontSizeInput.value = clamped;
+  if (clamped !== activeDrawingStyle.value.fontSize) {
+    handleStyleChange('fontSize', clamped);
+  }
+};
+
+const toggleFontSizeDropdown = () => {
+  if (showFontSizeDropdown.value) {
+    showFontSizeDropdown.value = false;
+    return;
+  }
+  showOpacityDropdown.value = false;
+  if (fontSizeComboRef.value) {
+    const rect = fontSizeComboRef.value.getBoundingClientRect();
+    fontSizeDropdownPos.value = { top: rect.bottom + 4, left: rect.left };
+  }
+  showFontSizeDropdown.value = true;
+};
+
+const selectFontSizePreset = (size: number) => {
+  fontSizeInput.value = size;
+  showFontSizeDropdown.value = false;
+  handleStyleChange('fontSize', size);
+};
+
+// 顶部不透明度手动输入 + 快捷下拉预设 (控制组件整体不透明度 0% ~ 100%)
+const opacityPresets = [0, 10, 20, 35, 50, 65, 80, 90, 100];
+const opacityPercentInput = ref<number>(Math.round(activeDrawingStyle.value.opacity * 100));
+const showOpacityDropdown = ref(false);
+const opacityComboRef = ref<HTMLElement | null>(null);
+const opacityDropdownPos = ref({ top: 0, left: 0 });
+
+watch(() => activeDrawingStyle.value.opacity, (val) => {
+  opacityPercentInput.value = Math.round((val !== undefined ? val : 1) * 100);
+});
+
+const commitOpacityInput = (rawVal?: any) => {
+  const num = Number(rawVal !== undefined ? rawVal : opacityPercentInput.value);
+  if (!Number.isFinite(num)) {
+    opacityPercentInput.value = Math.round((activeDrawingStyle.value.opacity ?? 1) * 100);
+    return;
+  }
+  const clamped = Math.max(0, Math.min(100, Math.round(num)));
+  opacityPercentInput.value = clamped;
+  handleStyleChange('opacity', Number((clamped / 100).toFixed(2)));
+};
+
+const toggleOpacityDropdown = () => {
+  if (showOpacityDropdown.value) {
+    showOpacityDropdown.value = false;
+    return;
+  }
+  showFontSizeDropdown.value = false;
+  if (opacityComboRef.value) {
+    const rect = opacityComboRef.value.getBoundingClientRect();
+    opacityDropdownPos.value = { top: rect.bottom + 4, left: rect.left };
+  }
+  showOpacityDropdown.value = true;
+};
+
+const selectOpacityPreset = (pct: number) => {
+  opacityPercentInput.value = pct;
+  showOpacityDropdown.value = false;
+  handleStyleChange('opacity', Number((pct / 100).toFixed(2)));
 };
 
 const standardPalette = [
@@ -659,31 +753,6 @@ const standardPalette = [
           <Play class="w-4 h-4 fill-slate-950" />
           <span>进入监控运行</span>
         </button>
-
-        <!-- MDI / Electron 窗口管理控制按钮群 -->
-        <div v-if="isMaximized || isElectron" class="flex items-center gap-0.5 pl-1.5 border-l border-[#cfc5b0] shrink-0">
-          <button
-            @click="emit('minimize:window')"
-            class="w-7 h-7 rounded hover:bg-[#d4caaf] text-slate-600 hover:text-slate-900 flex items-center justify-center transition-colors cursor-pointer"
-            title="最小化窗口"
-          >
-            <Minus class="w-4 h-4" />
-          </button>
-          <button
-            @click="emit('restore:window')"
-            class="w-7 h-7 rounded hover:bg-[#d4caaf] text-slate-600 hover:text-slate-900 flex items-center justify-center transition-colors cursor-pointer"
-            title="还原窗口"
-          >
-            <Copy class="w-4 h-4" />
-          </button>
-          <button
-            @click="emit('close:window')"
-            class="w-7 h-7 rounded hover:bg-rose-500 hover:text-white text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
-            title="关闭图形编辑窗口"
-          >
-            <X class="w-4 h-4" />
-          </button>
-        </div>
       </div>
     </div>
 
@@ -721,8 +790,8 @@ const standardPalette = [
         <div class="flex items-center bg-[#f2eee3] p-0.5 rounded-md border border-[#cfc5b0] shadow-2xs gap-0.5">
           <button
             @click="emit('update:showRuler', !showRuler)"
-            class="p-1.5 rounded cursor-pointer transition-colors"
-            :class="showRuler ? 'bg-sky-100 text-sky-800 font-medium border border-sky-300' : 'text-slate-800 hover:bg-[#e4dcce]'"
+            class="p-1.5 rounded border cursor-pointer transition-colors"
+            :class="showRuler ? 'bg-sky-100 text-sky-800 font-medium border-sky-300' : 'border-transparent text-slate-800 hover:bg-[#e4dcce]'"
             :title="showRuler ? '标尺: 已开启' : '标尺: 已关闭'"
           >
             <RulerIcon class="w-4 h-4 stroke-[2]" />
@@ -730,8 +799,8 @@ const standardPalette = [
 
           <button
             @click="emit('update:showGrid', !showGrid)"
-            class="p-1.5 rounded cursor-pointer transition-colors"
-            :class="showGrid ? 'bg-sky-100 text-sky-800 font-medium border border-sky-300' : 'text-slate-800 hover:bg-[#e4dcce]'"
+            class="p-1.5 rounded border cursor-pointer transition-colors"
+            :class="showGrid ? 'bg-sky-100 text-sky-800 font-medium border-sky-300' : 'border-transparent text-slate-800 hover:bg-[#e4dcce]'"
             title="切换网格底图"
           >
             <Grid class="w-4 h-4 stroke-[2]" />
@@ -739,8 +808,8 @@ const standardPalette = [
 
           <button
             @click="emit('update:snapToGrid', !snapToGrid)"
-            class="p-1.5 rounded cursor-pointer transition-colors"
-            :class="snapToGrid ? 'bg-sky-100 text-sky-800 font-medium border border-sky-300' : 'text-slate-800 hover:bg-[#e4dcce]'"
+            class="p-1.5 rounded border cursor-pointer transition-colors"
+            :class="snapToGrid ? 'bg-sky-100 text-sky-800 font-medium border-sky-300' : 'border-transparent text-slate-800 hover:bg-[#e4dcce]'"
             :title="snapToGrid ? '网格吸附: 已开启' : '网格吸附: 已关闭'"
           >
             <Magnet class="w-4 h-4 stroke-[2]" />
@@ -770,8 +839,8 @@ const standardPalette = [
 
           <button
             @click="emit('update:orthogonalLock', !orthogonalLock)"
-            class="p-1.5 rounded cursor-pointer transition-colors ml-0.5"
-            :class="orthogonalLock ? 'bg-amber-100 text-amber-800 font-medium border border-amber-300' : 'text-slate-800 hover:bg-[#e4dcce]'"
+            class="p-1.5 rounded border cursor-pointer transition-colors ml-0.5"
+            :class="orthogonalLock ? 'bg-amber-100 text-amber-800 font-medium border-amber-300' : 'border-transparent text-slate-800 hover:bg-[#e4dcce]'"
             :title="orthogonalLock ? '正交走线锁定: 开启 (0°/90°/180°)' : '正交走线锁定: 关闭 (自由角走线)'"
           >
             <Maximize class="w-4 h-4 stroke-[2]" />
@@ -1011,10 +1080,10 @@ const standardPalette = [
       <div class="flex items-center bg-[#f2eee3] p-0.5 rounded-md border border-[#cfc5b0] shadow-2xs gap-0.5 shrink-0">
         <button
           @click="emit('update:drawTool', 'select')"
-          class="p-1.5 rounded transition-colors cursor-pointer"
+          class="p-1.5 rounded border transition-colors cursor-pointer"
           :class="drawTool === 'select' 
-            ? 'bg-sky-100 text-sky-800 font-bold border border-sky-300' 
-            : 'text-slate-600 hover:text-slate-900 hover:bg-[#e4dcce]'"
+            ? 'bg-sky-100 text-sky-800 font-bold border-sky-300' 
+            : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-[#e4dcce]'"
           title="选择指针 (V / ESC): 框选/平移/缩放图元"
         >
           <MousePointer class="w-4.5 h-4.5 stroke-[2.2]" />
@@ -1022,10 +1091,10 @@ const standardPalette = [
 
         <button
           @click="emit('update:drawTool', 'draw-polyline')"
-          class="p-1.5 rounded transition-colors cursor-pointer"
+          class="p-1.5 rounded border transition-colors cursor-pointer"
           :class="drawTool === 'draw-polyline' 
-            ? 'bg-amber-100 text-amber-800 font-bold border border-amber-300' 
-            : 'text-slate-600 hover:text-slate-900 hover:bg-[#e4dcce]'"
+            ? 'bg-amber-100 text-amber-800 font-bold border-amber-300' 
+            : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-[#e4dcce]'"
           title="绘制母线/折线 (L): 连续拐点，双击结束"
         >
           <Workflow class="w-4.5 h-4.5 stroke-[2.2]" />
@@ -1033,10 +1102,10 @@ const standardPalette = [
 
         <button
           @click="emit('update:drawTool', 'draw-arrow')"
-          class="p-1.5 rounded transition-colors cursor-pointer"
+          class="p-1.5 rounded border transition-colors cursor-pointer"
           :class="drawTool === 'draw-arrow' 
-            ? 'bg-emerald-100 text-emerald-800 font-bold border border-emerald-300' 
-            : 'text-slate-600 hover:text-slate-900 hover:bg-[#e4dcce]'"
+            ? 'bg-emerald-100 text-emerald-800 font-bold border-emerald-300' 
+            : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-[#e4dcce]'"
           title="绘制导向箭头: 起点到终点"
         >
           <MoveRight class="w-4.5 h-4.5 stroke-[2.2]" />
@@ -1051,10 +1120,10 @@ const standardPalette = [
           v-for="geo in basicGeometryTools"
           :key="geo.type"
           @click="emit('select:shape', geo.type)"
-          class="p-1.5 rounded transition-colors cursor-pointer"
+          class="p-1.5 rounded border transition-colors cursor-pointer"
           :class="drawTool === 'place-component' && activeShapeType === geo.type
-            ? 'bg-sky-100 text-sky-800 font-bold border border-sky-300' 
-            : 'text-slate-600 hover:text-slate-900 hover:bg-[#e4dcce]'"
+            ? 'bg-sky-100 text-sky-800 font-bold border-sky-300' 
+            : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-[#e4dcce]'"
           :title="geo.desc"
         >
           <component 
@@ -1119,28 +1188,36 @@ const standardPalette = [
             />
           </div>
 
-          <!-- C. 底色不透明度调节 (可调至 100% 完全不透明) -->
-          <div class="flex items-center gap-1.5 pl-1.5 border-l border-[#cfc5b0]" title="填充底色不透明度 (0% 透明 ~ 100% 完全不透明)">
+          <!-- C. 组件不透明度调节 (0% 全透 ~ 100% 完全不透，支持手输与下拉选择) -->
+          <div class="flex items-center gap-1.5 pl-1.5 border-l border-[#cfc5b0]" title="组件不透明度 (0% 透明 ~ 100% 完全不透明)">
             <span class="text-[13px] text-slate-800 font-bold tracking-wide">不透明度:</span>
-            <select
-              :value="Math.round((activeDrawingStyle.fillOpacity !== undefined ? activeDrawingStyle.fillOpacity : 1) * 100)"
-              @change="handleStyleChange('fillOpacity', Number(($event.target as HTMLSelectElement).value) / 100)"
-              class="bg-[#f8f5ee] hover:bg-[#f0ebe0] border border-[#cfc5b0] rounded px-2 py-0.5 text-[13px] text-slate-900 font-bold focus:outline-hidden cursor-pointer"
-            >
-              <option :value="0">0% (全透)</option>
-              <option :value="10">10%</option>
-              <option :value="20">20%</option>
-              <option :value="35">35%</option>
-              <option :value="50">50% (半透)</option>
-              <option :value="65">65%</option>
-              <option :value="80">80%</option>
-              <option :value="90">90%</option>
-              <option :value="100">100% (完全不透)</option>
-            </select>
+            <div ref="opacityComboRef" class="relative flex items-center bg-[#f8f5ee] border border-[#cfc5b0] rounded overflow-hidden navbar-opacity-combo">
+              <input
+                v-model.number="opacityPercentInput"
+                type="number"
+                min="0"
+                max="100"
+                step="5"
+                @change="commitOpacityInput()"
+                @blur="commitOpacityInput()"
+                @keydown.enter.prevent="commitOpacityInput(); ($event.target as HTMLInputElement).blur();"
+                class="w-11 bg-transparent px-1.5 py-0.5 text-[13px] text-slate-900 font-mono font-bold text-center focus:outline-hidden"
+                title="手动输入不透明度百分比 (0 ~ 100)"
+              />
+              <span class="text-[11px] text-slate-500 font-mono pr-0.5 select-none">%</span>
+              <button
+                type="button"
+                @click.stop="toggleOpacityDropdown"
+                class="px-1 py-0.5 h-full hover:bg-[#e4dcce] text-slate-600 border-l border-[#cfc5b0] cursor-pointer flex items-center"
+                title="选择常用不透明度"
+              >
+                <ChevronDown class="w-3.5 h-3.5" />
+              </button>
+            </div>
             <button
-              @click="handleStyleChange('fillOpacity', 1)"
+              @click="selectOpacityPreset(100)"
               class="px-2 py-0.5 rounded text-[12px] font-bold border transition-colors cursor-pointer"
-              :class="activeDrawingStyle.fillOpacity >= 0.99
+              :class="activeDrawingStyle.opacity >= 0.99
                 ? 'bg-emerald-200 text-emerald-900 border-emerald-400 font-bold' 
                 : 'bg-[#f8f5ee] text-slate-800 border-[#cfc5b0] hover:bg-[#eae2d3]'"
               title="一键设为 100% 完全不透明"
@@ -1185,37 +1262,32 @@ const standardPalette = [
             </select>
           </div>
 
-          <!-- F. 文字字号与粗细 (丰富字号选项) -->
-          <div class="flex items-center gap-1.5 pl-1.5 border-l border-[#cfc5b0]" title="文字字号与加粗">
+          <!-- F. 文字字号与粗细 (支持直接手动输入任意字号 + 下拉快捷选择) -->
+          <div class="flex items-center gap-1.5 pl-1.5 border-l border-[#cfc5b0]" title="文字字号与加粗 (支持直接输入数字或下拉选择)">
             <span class="text-[13px] text-slate-800 font-bold tracking-wide">字号:</span>
-            <select
-              :value="activeDrawingStyle.fontSize"
-              @change="handleStyleChange('fontSize', Number(($event.target as HTMLSelectElement).value))"
-              class="bg-[#f8f5ee] hover:bg-[#f0ebe0] border border-[#cfc5b0] rounded px-2 py-0.5 text-[13px] text-slate-900 font-bold focus:outline-hidden cursor-pointer"
-            >
-              <option :value="8">8px</option>
-              <option :value="9">9px</option>
-              <option :value="10">10px</option>
-              <option :value="11">11px</option>
-              <option :value="12">12px</option>
-              <option :value="13">13px</option>
-              <option :value="14">14px (默认)</option>
-              <option :value="15">15px</option>
-              <option :value="16">16px</option>
-              <option :value="18">18px</option>
-              <option :value="20">20px</option>
-              <option :value="22">22px</option>
-              <option :value="24">24px</option>
-              <option :value="26">26px</option>
-              <option :value="28">28px</option>
-              <option :value="32">32px</option>
-              <option :value="36">36px</option>
-              <option :value="42">42px</option>
-              <option :value="48">48px</option>
-              <option :value="56">56px</option>
-              <option :value="64">64px</option>
-              <option :value="72">72px</option>
-            </select>
+            <div ref="fontSizeComboRef" class="relative flex items-center bg-[#f8f5ee] border border-[#cfc5b0] rounded overflow-hidden navbar-fontsize-combo">
+              <input
+                v-model.number="fontSizeInput"
+                type="number"
+                min="6"
+                max="300"
+                step="1"
+                @change="commitFontSizeInput()"
+                @blur="commitFontSizeInput()"
+                @keydown.enter.prevent="commitFontSizeInput(); ($event.target as HTMLInputElement).blur();"
+                class="w-12 bg-transparent px-1.5 py-0.5 text-[13px] text-slate-900 font-mono font-bold text-center focus:outline-hidden"
+                title="手动输入字号像素值 (6 ~ 300px)，回车确认"
+              />
+              <span class="text-[11px] text-slate-500 font-mono pr-0.5 select-none">px</span>
+              <button
+                type="button"
+                @click.stop="toggleFontSizeDropdown"
+                class="px-1 py-0.5 h-full hover:bg-[#e4dcce] text-slate-600 border-l border-[#cfc5b0] cursor-pointer flex items-center"
+                title="展开常用字号预设"
+              >
+                <ChevronDown class="w-3.5 h-3.5" />
+              </button>
+            </div>
             <!-- 加粗切换 -->
             <button
               @click="handleStyleChange('fontWeight', activeDrawingStyle.fontWeight === 'bold' ? 'normal' : 'bold')"
@@ -1232,4 +1304,45 @@ const standardPalette = [
       </div>
     </div>
   </header>
+
+  <!-- 悬浮下拉列表：字号预设 (Teleport 防止被横向滚动条裁剪) -->
+  <Teleport to="body">
+    <div
+      v-if="showFontSizeDropdown"
+      @click.stop
+      class="fixed z-[9999] w-24 max-h-64 overflow-y-auto bg-[#f2eee3] border border-[#b8ad96] rounded-md shadow-xl py-1 text-[13px] font-mono text-slate-900 navbar-fontsize-combo custom-scrollbar"
+      :style="{ top: `${fontSizeDropdownPos.top}px`, left: `${fontSizeDropdownPos.left}px` }"
+    >
+      <button
+        v-for="sz in fontSizePresets"
+        :key="'fs-' + sz"
+        type="button"
+        @click="selectFontSizePreset(sz)"
+        class="w-full px-2.5 py-1 text-left hover:bg-[#dfd6bf] flex items-center justify-between cursor-pointer"
+        :class="{ 'bg-sky-100 text-sky-900 font-bold': activeDrawingStyle.fontSize === sz }"
+      >
+        <span>{{ sz }}px</span>
+        <Check v-if="activeDrawingStyle.fontSize === sz" class="w-3.5 h-3.5 text-sky-700" />
+      </button>
+    </div>
+
+    <div
+      v-if="showOpacityDropdown"
+      @click.stop
+      class="fixed z-[9999] w-28 max-h-64 overflow-y-auto bg-[#f2eee3] border border-[#b8ad96] rounded-md shadow-xl py-1 text-[13px] font-mono text-slate-900 navbar-opacity-combo custom-scrollbar"
+      :style="{ top: `${opacityDropdownPos.top}px`, left: `${opacityDropdownPos.left}px` }"
+    >
+      <button
+        v-for="pct in opacityPresets"
+        :key="'op-' + pct"
+        type="button"
+        @click="selectOpacityPreset(pct)"
+        class="w-full px-2.5 py-1 text-left hover:bg-[#dfd6bf] flex items-center justify-between cursor-pointer"
+        :class="{ 'bg-sky-100 text-sky-900 font-bold': Math.round((activeDrawingStyle.opacity ?? 1) * 100) === pct }"
+      >
+        <span>{{ pct }}%</span>
+        <Check v-if="Math.round((activeDrawingStyle.opacity ?? 1) * 100) === pct" class="w-3.5 h-3.5 text-sky-700" />
+      </button>
+    </div>
+  </Teleport>
 </template>

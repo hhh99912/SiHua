@@ -71,18 +71,15 @@ if (process.platform === 'linux') {
   app.commandLine.appendSwitch('high-dpi-support', '1');
   app.commandLine.appendSwitch('force-color-profile', 'srgb');
 
-  // 3. 彻底对标 Qt 原生工业渲染引擎 (解决凝思本地及远程桌面 VNC/RDP 毛刺与模糊的核心技术方案)
-  // 核心机理：Qt 在 Linux 下默认采用纯灰度抗锯齿 (Grayscale Antialiasing) 与整数物理像素对齐，
-  // 绝不开启 LCD RGB 次像素彩边渲染。
-  // 远程桌面 (VNC/RDP/XRDP/SPICE) 使用 JPEG/H.264 视频流编码并采用 YUV 4:2:0 颜色下采样，
-  // 次像素红蓝伪彩边会被压缩算法严重劣化为脏斑和彩色毛刺；
-  // 因此彻底禁用 LCD 彩色次像素，切换为高精度纯净灰度抗锯齿，使字形在远程压缩下依然如 Qt 般极其干净锐利！
+  // 3. Linux (凝思 OS 4.9 / 96DPI 液晶屏) 终极高清字体调优：
+  // 保留 LCD RGB 次像素抗锯齿（默认开启，与桌面 Chrome 浏览器完全一致的 3 倍水平锐度；仅当远程 VNC/RDP 显式指定 SCADA_DISABLE_LCD=1 时关闭）
+  // 同时采用 medium 级别 FreeType Hinting 强制笔画贴合 96DPI 整数物理像素网格，消除文字发虚模糊
   app.commandLine.appendSwitch('enable-font-antialiasing');
-  app.commandLine.appendSwitch('disable-lcd-text'); // 彻底关闭 LCD RGB 次像素，消除远程桌面红蓝毛刺
-  app.commandLine.appendSwitch('disable-font-subpixel-positioning'); // 消除亚像素浮点排版，让文字字形与 Qt 一样严格吸附于整数物理像素网格
-  
-  // 字体微调采用 slight 模式：保留矢量字形原貌，消除 full hinting 强制对齐带来的笔画粗细不均与断笔毛刺
-  const hintingMode = process.env.SCADA_FONT_HINTING || 'slight';
+  if (process.env.SCADA_DISABLE_LCD === '1') {
+    app.commandLine.appendSwitch('disable-lcd-text');
+  }
+  app.commandLine.appendSwitch('disable-font-subpixel-positioning');
+  const hintingMode = process.env.SCADA_FONT_HINTING || 'medium';
   app.commandLine.appendSwitch('font-render-hinting', hintingMode);
 
   // 4. 显卡与图形光栅化调优 (严格适配 Intel 2代核显 i915 / Linux 4.9 内核稳定防护)
@@ -429,6 +426,7 @@ function createDaemonBarWindow(): BrowserWindow {
       contextIsolation: true,
       sandbox: false,
       webSecurity: false,
+      nativeWindowOpen: true,
       backgroundThrottling: false,
       spellcheck: false
     }
@@ -446,12 +444,7 @@ function createDaemonBarWindow(): BrowserWindow {
     daemonBarWindow?.moveTop();
   });
 
-  daemonBarWindow.on('blur', () => {
-    if (daemonBarWindow && !daemonBarWindow.isDestroyed() && daemonBarWindow.isVisible()) {
-      daemonBarWindow.setAlwaysOnTop(true, 'screen-saver');
-      daemonBarWindow.moveTop();
-    }
-  });
+  // 总管底栏已通过 type:'dock'/'toolbar' + setAlwaysOnTop(true, 'screen-saver') 锁定置顶层，无需在每次失焦时反复 moveTop() 引发重排闪烁
 
   daemonBarWindow.on('closed', () => {
     daemonBarWindow = null;
@@ -494,6 +487,7 @@ function createStartMenuWindow(): BrowserWindow {
       contextIsolation: true,
       sandbox: false,
       webSecurity: false,
+      nativeWindowOpen: true,
       backgroundThrottling: false,
       spellcheck: false
     }
@@ -546,6 +540,7 @@ function createUserMenuWindow(): BrowserWindow {
       contextIsolation: true,
       sandbox: false,
       webSecurity: false,
+      nativeWindowOpen: true,
       backgroundThrottling: false,
       spellcheck: false
     }
@@ -589,50 +584,75 @@ function exitAllScadaProcesses() {
   app.quit();
 }
 
-// 凝思 X11 窗口置顶与焦点抢占强化：突破 X11 焦点窃取防护 (Focus Stealing Prevention)，确保新开或切换的子模块窗口真实跃升到当前活动窗口之上
+const noFocusOnInitialShow = new WeakSet<BrowserWindow>();
+
+// 子模块窗口置顶与焦点切换：仅在普通窗口层内唤起并聚焦目标窗口，绝不临时提升为 alwaysOnTop 遮挡或重排总管底栏
 function bringModuleWindowToFront(win: BrowserWindow) {
   if (!win || win.isDestroyed()) return;
+  noFocusOnInitialShow.delete(win);
   try {
-    win.setSkipTaskbar(false);
-    if (win.isMinimized()) win.restore();
-
-    if (process.platform === 'linux') {
-      win.setAlwaysOnTop(true);
+    const wasVisible = win.isVisible();
+    if (!wasVisible) {
+      win.setSkipTaskbar(false);
+    }
+    if (win.isMinimized()) {
+      win.restore();
+    }
+    if (!wasVisible) {
+      win.show();
+    }
+    if (!win.isMaximized()) {
+      win.maximize();
     }
 
-    win.show();
-    win.moveTop();
-    app.focus({ steal: true });
-    win.focus();
-
-    if (isGlobalScadaFullscreen || !win.isMaximized()) {
-      win.maximize();
+    if (!win.isFocused()) {
+      win.moveTop();
+      app.focus({ steal: true });
+      win.focus();
     }
 
     if (isGlobalScadaFullscreen) {
       win.webContents.send('scada:fullscreen-state', true);
-    }
-
-    if (process.platform === 'linux') {
-      setTimeout(() => {
-        if (win && !win.isDestroyed()) {
-          win.setAlwaysOnTop(false);
-          win.moveTop();
-          win.focus();
-        }
-        if (daemonBarWindow && !daemonBarWindow.isDestroyed() && daemonBarWindow.isVisible()) {
-          daemonBarWindow.setAlwaysOnTop(true, 'screen-saver');
-          daemonBarWindow.moveTop();
-        }
-      }, 60);
     }
   } catch (err) {
     console.warn('[SCADA] bringModuleWindowToFront warning:', err);
   }
 }
 
-function openModuleWindow(moduleId: string, silentBackground = false): BrowserWindow {
-  if (!silentBackground) {
+// 首次启动展现子模块窗口：当 focusOnShow=false 时（如启动自启的常驻全站告警），显示在任务栏中但不抢占监控运行主窗口焦点
+function showModuleWindowInitial(win: BrowserWindow) {
+  if (!win || win.isDestroyed()) return;
+  if (noFocusOnInitialShow.has(win)) {
+    noFocusOnInitialShow.delete(win);
+    try {
+      win.setSkipTaskbar(false);
+      if (win.isMinimized()) {
+        win.restore();
+      }
+      if (!win.isVisible()) {
+        win.showInactive();
+      }
+      if (!win.isMaximized()) {
+        win.maximize();
+      }
+      if (isGlobalScadaFullscreen) {
+        win.webContents.send('scada:fullscreen-state', true);
+      }
+      const monitorWin = moduleWindows.get('monitor-screen');
+      if (monitorWin && !monitorWin.isDestroyed() && monitorWin.isVisible()) {
+        monitorWin.moveTop();
+        monitorWin.focus();
+      }
+    } catch (err) {
+      console.warn('[SCADA] showModuleWindowInitial warning:', err);
+    }
+    return;
+  }
+  bringModuleWindowToFront(win);
+}
+
+function openModuleWindow(moduleId: string, silentBackground = false, focusOnShow = true): BrowserWindow {
+  if (!silentBackground && focusOnShow) {
     if (startMenuWindow && !startMenuWindow.isDestroyed()) {
       startMenuWindow.hide();
     }
@@ -644,7 +664,14 @@ function openModuleWindow(moduleId: string, silentBackground = false): BrowserWi
   const existing = moduleWindows.get(moduleId);
   if (existing && !existing.isDestroyed()) {
     if (!silentBackground) {
-      bringModuleWindowToFront(existing);
+      if (focusOnShow) {
+        bringModuleWindowToFront(existing);
+      } else {
+        existing.setSkipTaskbar(false);
+        if (!existing.isVisible()) {
+          existing.showInactive();
+        }
+      }
     }
     return existing;
   }
@@ -691,44 +718,63 @@ function openModuleWindow(moduleId: string, silentBackground = false): BrowserWi
   crashMonitor.attachWindow(win);
 
   // 后台静默预启动模式（如全站告警后台常驻服务）：先隐藏任务栏图标，待用户点击打开时再显示
+  let isWinClosing = false;
+  let initialShowTimer: NodeJS.Timeout | null = null;
+  let fallbackShowTimer: NodeJS.Timeout | null = null;
+
   if (silentBackground) {
     win.setSkipTaskbar(true);
   } else {
+    if (!focusOnShow) {
+      noFocusOnInitialShow.add(win);
+    }
     let hasShown = false;
     const showWin = () => {
-      if (hasShown) return;
-      if (win && !win.isDestroyed()) {
-        hasShown = true;
-        bringModuleWindowToFront(win);
+      if (hasShown || isWinClosing) return;
+      hasShown = true;
+      if (win && !win.isDestroyed() && !win.isVisible()) {
+        showModuleWindowInitial(win);
       }
     };
 
     // 优先等待前端 DOM 装载与首帧提交，消除任何空白白屏过渡
     win.webContents.once('did-finish-load', () => {
+      if (isWinClosing || win.isDestroyed()) return;
       if (isGlobalScadaFullscreen) {
         win.webContents.send('scada:fullscreen-state', true);
       }
-      setTimeout(showWin, 80);
+      initialShowTimer = setTimeout(showWin, 80);
     });
 
     win.once('ready-to-show', () => {
-      setTimeout(showWin, 100);
+      if (isWinClosing || win.isDestroyed()) return;
+      if (!initialShowTimer) initialShowTimer = setTimeout(showWin, 100);
     });
 
     // 保底：即使 ready-to-show 触发受阻，在 1200ms 后强制呼出窗口
-    setTimeout(showWin, 1200);
+    fallbackShowTimer = setTimeout(showWin, 1200);
   }
 
   // 全站告警窗口采用南瑞后台常驻机制：点击关闭按钮仅隐藏到后台继续 100ms 轮询记录，不销毁进程
-  if (moduleId === 'alarm-window') {
-    win.on('close', (e) => {
+  win.on('close', (e) => {
+    if (moduleId === 'alarm-window') {
       if (!isAppQuitting) {
         e.preventDefault();
         win.setSkipTaskbar(true);
         win.hide();
       }
-    });
-  }
+      return;
+    }
+    isWinClosing = true;
+    if (initialShowTimer) {
+      clearTimeout(initialShowTimer);
+      initialShowTimer = null;
+    }
+    if (fallbackShowTimer) {
+      clearTimeout(fallbackShowTimer);
+      fallbackShowTimer = null;
+    }
+  });
 
   win.on('closed', () => {
     moduleWindows.delete(moduleId);
@@ -754,10 +800,22 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle('scada:close-module', (_event, moduleId: string) => {
+  ipcMain.handle('scada:close-module', (event, moduleId: string) => {
     const win = moduleWindows.get(moduleId);
-    if (win && !win.isDestroyed()) {
-      win.close();
+    const callerWin = BrowserWindow.fromWebContents(event.sender);
+    const target =
+      win && !win.isDestroyed()
+        ? win
+        : callerWin && !callerWin.isDestroyed() && callerWin !== daemonBarWindow
+          ? callerWin
+          : null;
+    if (target) {
+      // 延后到 IPC 返回之后再关闭窗口，防止在 Linux Electron 14 中关闭发送方渲染器引发 IPC/窗口销毁竞态段错误
+      setImmediate(() => {
+        if (!target.isDestroyed()) {
+          target.close();
+        }
+      });
     }
     return { success: true };
   });
@@ -850,7 +908,7 @@ function setupIpcHandlers() {
       return;
     }
     if (!win.isVisible()) {
-      bringModuleWindowToFront(win);
+      showModuleWindowInitial(win);
     }
   });
 
@@ -1018,7 +1076,11 @@ function setupIpcHandlers() {
 
   ipcMain.handle('window:close', (event) => {
     const callerWin = BrowserWindow.fromWebContents(event.sender) || mainWindow;
-    if (callerWin && !callerWin.isDestroyed()) callerWin.close();
+    if (callerWin && !callerWin.isDestroyed()) {
+      setImmediate(() => {
+        if (!callerWin.isDestroyed()) callerWin.close();
+      });
+    }
   });
 
   ipcMain.handle('window:toggle-fullscreen', (event) => {
@@ -1366,6 +1428,157 @@ function setupIpcHandlers() {
       return { success: true, data: merged };
     } catch (err: any) {
       return { success: false, error: err?.message || '写入 base.json 失败' };
+    }
+  });
+
+  // ---------------- SCADA Report JSON Files Disk Storage IPC (report/ 目录，与 graph 同级) ----------------
+  const getReportsDir = () => {
+    const execDir = app.isPackaged ? path.dirname(process.execPath) : process.cwd();
+    const dir = path.resolve(execDir, 'report');
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    return dir;
+  };
+  getReportsDir();
+
+  const sanitizeReportName = (name: string) => {
+    const cleaned = String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim();
+    return cleaned || '未命名报表';
+  };
+
+  ipcMain.handle('reports:load-all', async () => {
+    const dir = getReportsDir();
+    const reports: any[] = [];
+    const files: string[] = [];
+    try {
+      const entries = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.json') && !f.startsWith('.'));
+      for (const filename of entries) {
+        const fullPath = path.join(dir, filename);
+        try {
+          const raw = await fs.promises.readFile(fullPath, 'utf-8');
+          const parsed = JSON.parse(raw);
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            typeof parsed.rowCount === 'number' &&
+            typeof parsed.colCount === 'number' &&
+            parsed.cells &&
+            typeof parsed.cells === 'object'
+          ) {
+            const stat = fs.statSync(fullPath);
+            const name = String(parsed.name || filename.replace(/\.json$/i, '')).trim();
+            reports.push({
+              ...parsed,
+              id: parsed.id || `report_${filename.replace(/\.json$/i, '')}`,
+              name,
+              filename,
+              updatedAt: parsed.updatedAt || stat.mtime.toISOString()
+            });
+            files.push(filename);
+          }
+        } catch {}
+      }
+      reports.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+      return { success: true, reports, storageDir: 'report', absolutePath: dir, count: reports.length, files };
+    } catch (err: any) {
+      return { success: false, reports: [], storageDir: 'report', absolutePath: dir, count: 0, files: [], error: err?.message || '读取 report 目录失败' };
+    }
+  });
+
+  ipcMain.handle('reports:save-one', async (_event, payload: { report?: any; oldName?: string }) => {
+    try {
+      const dir = getReportsDir();
+      const doc = payload?.report;
+      if (!doc || typeof doc !== 'object') {
+        return { success: false, error: '报表数据无效' };
+      }
+      const currentName = String(doc.name || '').trim();
+      if (!currentName) {
+        return { success: false, error: '报表名称不能为空' };
+      }
+      const newFilename = `${sanitizeReportName(currentName)}.json`;
+      const newPath = path.join(dir, newFilename);
+
+      if (payload?.oldName && payload.oldName.trim() && payload.oldName.trim() !== currentName) {
+        const oldFilename = `${sanitizeReportName(payload.oldName.trim())}.json`;
+        const oldPath = path.join(dir, oldFilename);
+        if (fs.existsSync(oldPath) && oldPath !== newPath) {
+          try { fs.unlinkSync(oldPath); } catch {}
+        }
+      }
+
+      const dataToSave = {
+        ...doc,
+        id: doc.id || `report_${Date.now()}`,
+        name: currentName,
+        filename: newFilename,
+        updatedAt: new Date().toISOString()
+      };
+      await fs.promises.writeFile(newPath, JSON.stringify(dataToSave, null, 2), 'utf-8');
+      return { success: true, filename: newFilename, filePath: newPath, report: dataToSave };
+    } catch (err: any) {
+      return { success: false, error: err?.message || '保存报表文件失败' };
+    }
+  });
+
+  ipcMain.handle('reports:rename', async (_event, payload: { oldName: string; newName: string }) => {
+    try {
+      const dir = getReportsDir();
+      const oldName = String(payload?.oldName || '').trim();
+      const newName = String(payload?.newName || '').trim();
+      if (!oldName || !newName) {
+        return { success: false, error: '原名称与新名称均不能为空' };
+      }
+      const oldFilename = `${sanitizeReportName(oldName)}.json`;
+      const newFilename = `${sanitizeReportName(newName)}.json`;
+      const oldPath = path.join(dir, oldFilename);
+      const newPath = path.join(dir, newFilename);
+      if (!fs.existsSync(oldPath)) {
+        return { success: false, error: `未找到原报表文件: ${oldFilename}` };
+      }
+      if (oldPath !== newPath && fs.existsSync(newPath)) {
+        return { success: false, error: `报表「${newName}」已存在` };
+      }
+      const raw = await fs.promises.readFile(oldPath, 'utf-8');
+      const parsed = JSON.parse(raw);
+      parsed.name = newName;
+      parsed.filename = newFilename;
+      parsed.updatedAt = new Date().toISOString();
+      await fs.promises.writeFile(newPath, JSON.stringify(parsed, null, 2), 'utf-8');
+      if (oldPath !== newPath && fs.existsSync(oldPath)) {
+        await fs.promises.unlink(oldPath);
+      }
+      return { success: true, filename: newFilename };
+    } catch (err: any) {
+      return { success: false, error: err?.message || '重命名报表失败' };
+    }
+  });
+
+  ipcMain.handle('reports:delete-one', async (_event, reportName: string) => {
+    try {
+      const dir = getReportsDir();
+      const trimmed = String(reportName || '').trim();
+      if (!trimmed) return { success: false, error: '未指定报表名称' };
+      const fname = trimmed.toLowerCase().endsWith('.json') ? trimmed : `${sanitizeReportName(trimmed)}.json`;
+      const fullPath = path.join(dir, fname);
+      if (fs.existsSync(fullPath)) {
+        await fs.promises.unlink(fullPath);
+      }
+      return { success: true, filename: fname };
+    } catch (err: any) {
+      return { success: false, error: err?.message || '删除报表失败' };
+    }
+  });
+
+  ipcMain.handle('reports:open-dir', async () => {
+    const dir = getReportsDir();
+    try {
+      await shell.openPath(dir);
+      return { success: true, dir };
+    } catch (err: any) {
+      return { success: false, error: err?.message };
     }
   });
 
@@ -2006,33 +2219,29 @@ if (!gotTheLock) {
       session.defaultSession.clearCache().catch(() => {});
     } catch {}
 
-    // 3. 默认仅拉起“监控运行”子模块独立窗口，按需唤出“全站告警”，避免多窗口冷启动磁盘 I/O 争抢与双倍内存开销
+    // 3. 程序启动后自动打开常驻“全站告警”窗口（保证从启动起持续接收告警，关闭仅隐藏到后台）与“监控运行”主窗口
     setTimeout(() => {
-      openModuleWindow('monitor-screen');
-    }, 450);
+      openModuleWindow('alarm-window', false, false);
+    }, 300);
+    setTimeout(() => {
+      openModuleWindow('monitor-screen', false, true);
+    }, 550);
 
-    // 4. 凝思 X11 桌面防遮挡守护：确保总进程底栏永远处于所有桌面程序的最顶层
+    // 4. 凝思 X11 桌面防遮挡守护：仅在需要时轻量置顶，避免每秒高频刷新 _NET_WM_STATE 引发窗口关闭竞态
     setInterval(() => {
+      if (isAppQuitting) return;
       if (daemonBarWindow && !daemonBarWindow.isDestroyed() && daemonBarWindow.isVisible()) {
-        daemonBarWindow.setAlwaysOnTop(true, 'screen-saver');
         daemonBarWindow.moveTop();
         if (startMenuWindow && !startMenuWindow.isDestroyed() && startMenuWindow.isVisible()) {
-          startMenuWindow.setAlwaysOnTop(true, 'screen-saver');
           startMenuWindow.moveTop();
         }
         if (userMenuWindow && !userMenuWindow.isDestroyed() && userMenuWindow.isVisible()) {
-          userMenuWindow.setAlwaysOnTop(true, 'screen-saver');
           userMenuWindow.moveTop();
         }
       }
-    }, 1000);
+    }, 3000);
 
-    app.on('browser-window-focus', () => {
-      if (daemonBarWindow && !daemonBarWindow.isDestroyed() && daemonBarWindow.isVisible()) {
-        daemonBarWindow.setAlwaysOnTop(true, 'screen-saver');
-        daemonBarWindow.moveTop();
-      }
-    });
+    // 无需在每次窗口焦点切换时反复对总管底栏执行 moveTop()，避免子模块切换或重复点击底栏时底栏闪烁
 
     app.on('activate', () => {
       if (!daemonBarWindow || daemonBarWindow.isDestroyed()) {
