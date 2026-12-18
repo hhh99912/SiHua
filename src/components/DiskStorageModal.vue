@@ -41,7 +41,12 @@ const props = defineProps<Props>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'reload:screens', screens: ScreenItem[]): void;
+  (
+    e: 'reload:screens',
+    screens: ScreenItem[],
+    indexScreen?: { indexScreenName?: string; indexScreenId?: string },
+    renamedHints?: Record<string, string>
+  ): void;
   (e: 'update:index-screen', payload: { indexScreenName: string; indexScreenId: string }): void;
   (e: 'notify', msg: string): void;
 }>();
@@ -258,7 +263,7 @@ const handleReloadFromDisk = async () => {
   try {
     const res = await loadScreensFromDisk();
     if (res.success && res.screens && res.screens.length > 0) {
-      emit('reload:screens', res.screens);
+      emit('reload:screens', res.screens, res.indexScreen, res.renamedHints);
       statusMessage.value = `成功从 graph 目录载入 ${res.screens.length} 个合规工程文件！`;
       statusType.value = 'success';
       await refreshConfig();

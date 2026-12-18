@@ -5,9 +5,17 @@ import { withAlpha } from '../../utils/color';
 
 interface Props {
   component: ScreenComponent;
+  previewMode?: boolean;
 }
 
-const props = defineProps<Props>();
+const props = withDefaults(defineProps<Props>(), {
+  previewMode: false
+});
+
+const hitStripClass = computed(() => {
+  if (props.previewMode) return 'pointer-events-none';
+  return props.component.locked ? 'pointer-events-auto cursor-default' : 'pointer-events-auto cursor-move';
+});
 
 const borderState = computed(() => {
   const { type, style, customProps, width, height, name } = props.component;
@@ -33,13 +41,14 @@ const borderState = computed(() => {
 <template>
   <div 
     class="w-full h-full relative select-none pointer-events-none overflow-visible"
+    :class="{ '[&_*]:!pointer-events-none': previewMode }"
     :style="{ backgroundColor: borderState.bgColor !== 'transparent' ? borderState.bgColor : undefined }"
   >
-    <!-- Universal Perimeter Hit Strips: Allows clicking the 4 outer edge strokes to select and drag the border entity -->
-    <div class="absolute -top-2 left-0 right-0 h-4.5 pointer-events-auto cursor-move z-10" />
-    <div class="absolute -bottom-2 left-0 right-0 h-4.5 pointer-events-auto cursor-move z-10" />
-    <div class="absolute top-0 -left-2 bottom-0 w-4.5 pointer-events-auto cursor-move z-10" />
-    <div class="absolute top-0 -right-2 bottom-0 w-4.5 pointer-events-auto cursor-move z-10" />
+    <!-- Universal Perimeter Hit Strips: Only clicking/dragging near the 4 outer border lines selects/moves the border; interior stays click-through -->
+    <div class="absolute -top-[8px] left-0 right-0 h-[16px] z-10" :class="hitStripClass" />
+    <div class="absolute -bottom-[8px] left-0 right-0 h-[16px] z-10" :class="hitStripClass" />
+    <div class="absolute top-0 -left-[8px] bottom-0 w-[16px] z-10" :class="hitStripClass" />
+    <div class="absolute top-0 -right-[8px] bottom-0 w-[16px] z-10" :class="hitStripClass" />
 
     <!-- 0. STYLE: Minimalist Transparent Frame (极简透明边框 - 无任何文字特效，完全透明，精密直角卡角) -->
     <div 

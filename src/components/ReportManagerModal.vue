@@ -44,6 +44,12 @@ import {
   fetchScadaConfig
 } from '../utils/scadaClient';
 import {
+  requestScadaPrint,
+  ScadaPrintDocument,
+  ScadaPrintReportRow,
+  ScadaPrintReportCell
+} from '../utils/printerService';
+import {
   ReportTemplateDoc,
   CellData,
   CellStyle,
@@ -140,20 +146,35 @@ const effectiveWindow = computed(() => {
 // ============================================================================
 // 2. 磁盘报表文件管理（查看、新建、保存、重命名、删除）
 // ============================================================================
-const doc = ref<ReportTemplateDoc>(buildStarterTemplate('yc-hourly', scadaFacilities.value || []));
+const createEmptyReportDoc = (): ReportTemplateDoc => ({
+  id: '',
+  name: '',
+  rowCount: 0,
+  colCount: 0,
+  colWidths: [],
+  rowHeights: [],
+  cells: {},
+  merges: []
+});
+
+const doc = ref<ReportTemplateDoc>(createEmptyReportDoc());
+const hasActiveReport = ref<boolean>(false);
 const diskReports = ref<DiskReportDoc[]>([]);
 const savedDiskName = ref<string | null>(null); // null 表示当前尚未保存到磁盘
 const isDirty = ref<boolean>(false);
 const isLoadingDiskList = ref<boolean>(false);
 const isSavingDisk = ref<boolean>(false);
 
-// 新建报表弹窗状态（仅在内存新建，点击保存才写入磁盘）
+// 新建报表弹窗状态（先选模板，再命名，仅在内存新建，点击保存才写入磁盘）
 const showNewReportModal = ref<boolean>(false);
+const newReportStep = ref<1 | 2>(1);
 const newReportName = ref<string>('');
+const newReportNameError = ref<string>('');
 const newReportStarter = ref<StarterTemplateKey>('yc-hourly');
+const newReportNameInputRef = ref<HTMLInputElement | null>(null);
 
 // 重命名状态（禁止 window.prompt）
-const renamingTargetName = ref<string | null>(null); // '__CURRENT__' 表示当前打开报表，否则为磁盘列表项 name
+const renamingTargetName = ref<string | null>(null); // 磁盘列表项 name
 const renameInputText = ref<string>('');
 
 // 删除确认状态（禁止 window.confirm）
@@ -161,10 +182,24 @@ const pendingDeleteName = ref<string | null>(null);
 
 const generateUniqueDraftName = (base: string): string => {
   const existing = new Set(diskReports.value.map(r => r.name));
-  if (!existing.has(base) && doc.value.name !== base) return base;
+  if (!existing.has(base) && (!hasActiveReport.value || doc.value.name !== base)) return base;
   let idx = 1;
   while (existing.has(`${base}_${idx}`)) idx++;
   return `${base}_${idx}`;
+};
+
+const clearWorkspaceToEmpty = () => {
+  stopCalculation();
+  hasActiveReport.value = false;
+  doc.value = createEmptyReportDoc();
+  savedDiskName.value = null;
+  isDirty.value = false;
+  evalResult.value = null;
+  editingCell.value = null;
+  renamingTargetName.value = null;
+  pendingDeleteName.value = null;
+  errorNotice.value = '';
+  viewMode.value = 'preview';
 };
 
 const refreshDiskReports = async () => {
@@ -184,20 +219,30 @@ const refreshDiskReports = async () => {
 const reloadDiskReports = async () => {
   errorNotice.value = '';
   await refreshDiskReports();
+  if (diskReports.value.length === 0) {
+    if (!hasActiveReport.value || savedDiskName.value) {
+      clearWorkspaceToEmpty();
+    }
+    return;
+  }
   if (savedDiskName.value) {
     const matched = diskReports.value.find(r => r.name === savedDiskName.value);
     if (matched) {
       loadDiskReportIntoWorkspace(matched, viewMode.value === 'preview');
-      statusNotice.value = `已从磁盘重新载入 ${diskReports.value.length} 份报表，并同步当前报表「${matched.name}」`;
       return;
     }
+    loadDiskReportIntoWorkspace(diskReports.value[0], viewMode.value === 'preview');
+    return;
   }
-  statusNotice.value = `已从磁盘重新载入 ${diskReports.value.length} 份报表`;
+  if (!hasActiveReport.value) {
+    loadDiskReportIntoWorkspace(diskReports.value[0], true);
+  }
 };
 
 const loadDiskReportIntoWorkspace = (tpl: DiskReportDoc, switchToPreview: boolean = true) => {
   stopCalculation();
   doc.value = JSON.parse(JSON.stringify(tpl));
+  hasActiveReport.value = true;
   savedDiskName.value = tpl.name;
   isDirty.value = false;
   evalResult.value = null; // 不自动发 HTTP，等待点击「召唤数据」
@@ -205,7 +250,6 @@ const loadDiskReportIntoWorkspace = (tpl: DiskReportDoc, switchToPreview: boolea
   selectionEnd.value = { r: 0, c: 0 };
   editingCell.value = null;
   errorNotice.value = '';
-  statusNotice.value = `已打开磁盘报表「${tpl.name}」（请点击“召唤数据”获取最新历史值）`;
   if (switchToPreview) {
     viewMode.value = 'preview';
   }
@@ -214,16 +258,55 @@ const loadDiskReportIntoWorkspace = (tpl: DiskReportDoc, switchToPreview: boolea
   }
 };
 
+const newReportStarterMeta = [
+  { id: 'yc-hourly' as StarterTemplateKey, title: '遥测整点运行日报', desc: '预置 00:00~23:00 遥测 =YC 与日极值均值行' },
+  { id: 'dd-hourly' as StarterTemplateKey, title: '电度分时电量核算表', desc: '预置 =DD 表底码与相邻时段净电量公式' },
+  { id: 'extreme-summary' as StarterTemplateKey, title: '设备运行极值综合表', desc: '多设备 =MAX_PT / =MIN_PT / =AVG_PT 汇总' },
+  { id: 'yc-monthly' as StarterTemplateKey, title: '遥测月度运行统计报（01日~31日）', desc: '按日展示日最大/日最小/日均/日峰谷差及全月极值' },
+  { id: 'dd-monthly' as StarterTemplateKey, title: '电度月度电量汇总表（01日~31日）', desc: '每日 =DD 起码/止码、日电量及月累计汇总' },
+  { id: 'voltage-monthly' as StarterTemplateKey, title: '月度运行考核与合格率统计表', desc: '全月极值、=OVER_LIMIT_CNT 越限点次与 =PASS_RATE 合格率' },
+  { id: 'blank' as StarterTemplateKey, title: '空白自由表格', desc: '自定义单元格样式与公式' }
+];
+
+const selectedStarterTitle = computed(() => {
+  return newReportStarterMeta.find(item => item.id === newReportStarter.value)?.title || '报表模板';
+});
+
 const openNewReportDialog = () => {
   newReportStarter.value = 'yc-hourly';
   newReportName.value = generateUniqueDraftName('新建运行报表');
+  newReportNameError.value = '';
+  newReportStep.value = 1;
   showNewReportModal.value = true;
+};
+
+const goToNewReportNameStep = () => {
+  newReportNameError.value = '';
+  if (!newReportName.value.trim()) {
+    newReportName.value = generateUniqueDraftName('新建运行报表');
+  }
+  newReportStep.value = 2;
+  nextTick(() => {
+    if (newReportNameInputRef.value) {
+      newReportNameInputRef.value.focus();
+      newReportNameInputRef.value.select();
+    }
+  });
 };
 
 const confirmCreateNewReport = () => {
   const name = newReportName.value.trim();
   if (!name) {
-    errorNotice.value = '请输入报表名称';
+    newReportNameError.value = '请输入报表名称';
+    nextTick(() => newReportNameInputRef.value?.focus());
+    return;
+  }
+  if (diskReports.value.some(r => r.name === name)) {
+    newReportNameError.value = '磁盘已存在同名报表，请更换名称';
+    nextTick(() => {
+      newReportNameInputRef.value?.focus();
+      newReportNameInputRef.value?.select();
+    });
     return;
   }
   const tpl = buildStarterTemplate(newReportStarter.value, scadaFacilities.value || []);
@@ -232,23 +315,24 @@ const confirmCreateNewReport = () => {
 
   stopCalculation();
   doc.value = tpl;
+  hasActiveReport.value = true;
   savedDiskName.value = null; // 尚未保存至磁盘
   isDirty.value = true;
   evalResult.value = null;
   selectionStart.value = { r: 0, c: 0 };
   selectionEnd.value = { r: 0, c: 0 };
   editingCell.value = null;
+  newReportNameError.value = '';
   showNewReportModal.value = false;
   viewMode.value = 'design'; // 新建报表方便用户直接组态，也可随时切到预览
   if (tpl.defaultPeriodMode) {
     periodMode.value = tpl.defaultPeriodMode;
   }
-  statusNotice.value = `已在内存中新建报表「${name}」，点击「保存报表」后写入磁盘`;
   errorNotice.value = '';
 };
 
 const handleSaveReportToDisk = async () => {
-  if (isSavingDisk.value) return;
+  if (!hasActiveReport.value || isSavingDisk.value) return;
   commitFormulaBar();
   commitInlineEdit(false);
 
@@ -272,7 +356,6 @@ const handleSaveReportToDisk = async () => {
     if (res.success) {
       savedDiskName.value = name;
       isDirty.value = false;
-      statusNotice.value = `已保存报表「${name}」到磁盘`;
       await refreshDiskReports();
     } else {
       errorNotice.value = res.error || '保存报表到磁盘失败';
@@ -300,30 +383,6 @@ const confirmRename = async () => {
     return;
   }
 
-  if (target === '__CURRENT__') {
-    const oldName = doc.value.name;
-    if (newName === oldName) {
-      cancelRename();
-      return;
-    }
-    if (savedDiskName.value) {
-      const res = await renameReportOnDisk(savedDiskName.value, newName);
-      if (!res.success) {
-        errorNotice.value = res.error || '重命名磁盘文件失败';
-        return;
-      }
-      savedDiskName.value = newName;
-      await refreshDiskReports();
-      statusNotice.value = `已重命名报表为「${newName}」`;
-    } else {
-      isDirty.value = true;
-      statusNotice.value = `已修改草稿名称为「${newName}」（保存后生效）`;
-    }
-    doc.value.name = newName;
-    cancelRename();
-    return;
-  }
-
   // 重命名磁盘列表项
   if (newName === target) {
     cancelRename();
@@ -339,7 +398,6 @@ const confirmRename = async () => {
     doc.value.name = newName;
   }
   await refreshDiskReports();
-  statusNotice.value = `已重命名报表「${target}」→「${newName}」`;
   cancelRename();
 };
 
@@ -352,11 +410,11 @@ const confirmDeleteDiskReport = async (reportName: string) => {
   }
   await refreshDiskReports();
   if (savedDiskName.value === reportName) {
-    savedDiskName.value = null;
-    isDirty.value = true;
-    statusNotice.value = `已从磁盘删除「${reportName}」，当前工作区转为未保存草稿`;
-  } else {
-    statusNotice.value = `已删除磁盘报表「${reportName}」`;
+    if (diskReports.value.length > 0) {
+      loadDiskReportIntoWorkspace(diskReports.value[0], viewMode.value === 'preview');
+    } else {
+      clearWorkspaceToEmpty();
+    }
   }
 };
 
@@ -429,13 +487,13 @@ const setCellRaw = (r: number, c: number, raw: string) => {
 };
 
 const commitFormulaBar = () => {
-  if (viewMode.value !== 'design') return;
+  if (!hasActiveReport.value || viewMode.value !== 'design') return;
   const { r, c } = selectionStart.value;
   setCellRaw(r, c, formulaBarText.value);
 };
 
 const startInlineEdit = (r: number, c: number, initialChar?: string) => {
-  if (viewMode.value !== 'design') return;
+  if (!hasActiveReport.value || viewMode.value !== 'design') return;
   const m = findMergeCovering(doc.value.merges, r, c);
   const tr = m ? m.startRow : r;
   const tc = m ? m.startCol : c;
@@ -513,16 +571,21 @@ const onCellMouseDown = (r: number, c: number, e: MouseEvent) => {
 
 const onCellMouseEnter = (r: number, c: number) => {
   if (isDraggingMoveCells.value) {
+    if (moveHoverTarget.value?.r === r && moveHoverTarget.value?.c === c) return;
     moveHoverTarget.value = { r, c };
     return;
   }
   if (isDraggingFillHandle.value) {
+    if (fillTargetEnd.value?.r === r && fillTargetEnd.value?.c === c) return;
     fillTargetEnd.value = { r, c };
     return;
   }
   if (!isDraggingSelection.value) return;
-  const m = findMergeCovering(doc.value.merges, r, c);
-  selectionEnd.value = { r: m ? m.endRow : r, c: m ? m.endCol : c };
+  const m = mergeIndex.value.map.get(cellKey(r, c));
+  const nr = m ? m.endRow : r;
+  const nc = m ? m.endCol : c;
+  if (selectionEnd.value.r === nr && selectionEnd.value.c === nc) return;
+  selectionEnd.value = { r: nr, c: nc };
 };
 
 const onGridMouseMove = (e: MouseEvent) => {
@@ -1150,6 +1213,7 @@ const buildFormulaForPoint = (pt: WizardPoint): string => {
 };
 
 const insertPointFormulaToSelection = (pt: WizardPoint) => {
+  if (!hasActiveReport.value) return;
   if (viewMode.value !== 'design') {
     viewMode.value = 'design';
   }
@@ -1169,6 +1233,7 @@ const insertPointFormulaToSelection = (pt: WizardPoint) => {
 };
 
 const appendHourlyColumnForPoint = (pt: WizardPoint) => {
+  if (!hasActiveReport.value) return;
   if (viewMode.value !== 'design') {
     viewMode.value = 'design';
   }
@@ -1207,10 +1272,10 @@ const appendHourlyColumnForPoint = (pt: WizardPoint) => {
   selectionStart.value = { r: startR, c: startC };
   selectionEnd.value = { r: startR + 27, c: startC };
   markModified();
-  statusNotice.value = `已在 ${cellCoordToLabel(startR, startC)} 自动生成「${pt.name}」整点运行列`;
 };
 
 const appendMonthlyColumnForPoint = (pt: WizardPoint) => {
+  if (!hasActiveReport.value) return;
   if (viewMode.value !== 'design') {
     viewMode.value = 'design';
   }
@@ -1267,10 +1332,10 @@ const appendMonthlyColumnForPoint = (pt: WizardPoint) => {
   selectionStart.value = { r: startR, c: startC };
   selectionEnd.value = { r: startR + 34, c: startC };
   markModified();
-  statusNotice.value = `已在 ${cellCoordToLabel(startR, startC)} 自动生成「${pt.name}」月度逐日统计列（01日~31日）`;
 };
 
 const insertQuickFormulaSnippet = (snippet: string) => {
+  if (!hasActiveReport.value) return;
   viewMode.value = 'design';
   const { r, c } = selectionStart.value;
   setCellRaw(r, c, snippet);
@@ -1283,7 +1348,6 @@ const insertQuickFormulaSnippet = (snippet: string) => {
 const isCalculating = ref<boolean>(false);
 const evalResult = ref<ReportEvalResult | null>(null);
 const errorNotice = ref<string>('');
-const statusNotice = ref<string>('');
 let activeAbortController: AbortController | null = null;
 let isDisposed = false;
 
@@ -1293,6 +1357,9 @@ watch([periodMode, selectedDate, selectedMonth], () => {
 });
 
 const staticPreviewMap = computed<Record<string, EvaluatedCell>>(() => {
+  if (!hasActiveReport.value) return {};
+  if (viewMode.value === 'design' && showFormulasInDesign.value) return {};
+  if (evalResult.value) return {};
   return evaluateStaticPreview(doc.value);
 });
 
@@ -1306,6 +1373,7 @@ const stopCalculation = () => {
 
 // 只有点击「召唤数据」按钮才会执行
 const summonReportData = async () => {
+  if (!hasActiveReport.value) return;
   commitFormulaBar();
   commitInlineEdit(false);
 
@@ -1322,7 +1390,6 @@ const summonReportData = async () => {
   activeAbortController = controller;
 
   errorNotice.value = '';
-  statusNotice.value = '';
   isCalculating.value = true;
 
   try {
@@ -1341,11 +1408,6 @@ const summonReportData = async () => {
     if (controller.signal.aborted || isDisposed) return;
 
     evalResult.value = res;
-    if (res.diagnostics.length > 0) {
-      statusNotice.value = `召唤完成，其中 ${res.diagnostics.length} 个测点未配置历史采样（已显示 --）`;
-    } else {
-      statusNotice.value = `召唤成功：共查询 ${res.totalPointsQueried} 个测点（耗时 ${res.costMs}ms）`;
-    }
     viewMode.value = 'preview';
   } catch (err: any) {
     if (!controller.signal.aborted && !isDisposed) {
@@ -1362,19 +1424,22 @@ const summonReportData = async () => {
 // ============================================================================
 // 7. 渲染视图构建（默认居中、合并格、拖拽阴影高亮）
 // ============================================================================
-const isCellHiddenByMerge = (r: number, c: number): boolean => {
-  const m = findMergeCovering(doc.value.merges, r, c);
-  return Boolean(m && (m.startRow !== r || m.startCol !== c));
-};
-
-const getMergeSpan = (r: number, c: number): { rowspan: number; colspan: number } => {
-  const m = findMergeCovering(doc.value.merges, r, c);
-  if (!m || m.startRow !== r || m.startCol !== c) return { rowspan: 1, colspan: 1 };
-  return {
-    rowspan: m.endRow - m.startRow + 1,
-    colspan: m.endCol - m.startCol + 1
-  };
-};
+const mergeIndex = computed(() => {
+  const map = new Map<string, MergeRange>();
+  const hidden = new Set<string>();
+  for (const m of doc.value.merges) {
+    for (let rr = m.startRow; rr <= m.endRow; rr++) {
+      for (let cc = m.startCol; cc <= m.endCol; cc++) {
+        const k = cellKey(rr, cc);
+        map.set(k, m);
+        if (rr !== m.startRow || cc !== m.startCol) {
+          hidden.add(k);
+        }
+      }
+    }
+  }
+  return { map, hidden };
+});
 
 const isCellSelected = (r: number, c: number): boolean => {
   const { r1, r2, c1, c2 } = normalizedSel.value;
@@ -1407,134 +1472,180 @@ const isCellInMoveDropPreview = (r: number, c: number): boolean => {
   return r >= h.r && r <= h.r + rows && c >= h.c && c <= h.c + cols;
 };
 
-const getCellDisplay = (r: number, c: number): { text: string; isError: boolean; isFormula: boolean; title: string; style: CellStyle } => {
-  const k = cellKey(r, c);
-  const rawCell = doc.value.cells[k];
-  const raw = rawCell?.raw ?? '';
-  const style: CellStyle = { border: true, fontSize: 12, align: 'center', vAlign: 'middle', ...(rawCell?.style || {}) };
+interface CachedCellRender {
+  hidden: boolean;
+  rowspan: number;
+  colspan: number;
+  endCol: number;
+  text: string;
+  isError: boolean;
+  isFormula: boolean;
+  title: string;
+  tdStyle: Record<string, string | undefined>;
+}
 
-  if (viewMode.value === 'design' && showFormulasInDesign.value) {
-    return {
-      text: raw,
-      isError: false,
-      isFormula: raw.startsWith('='),
-      title: raw,
-      style
-    };
-  }
-
-  const ev: EvaluatedCell | undefined = evalResult.value?.cells[k] || staticPreviewMap.value[k];
-  if (ev) {
-    return {
-      text: ev.displayText,
-      isError: Boolean(ev.error),
-      isFormula: ev.isFormula,
-      title: ev.error ? `公式错误 ${ev.error}\n公式: ${ev.raw}` : (ev.isFormula ? `公式: ${ev.raw}` : ev.displayText),
-      style: ev.style
-    };
-  }
-
-  return {
-    text: raw.startsWith('=') ? '--' : raw,
-    isError: false,
-    isFormula: raw.startsWith('='),
-    title: raw,
-    style
-  };
-};
-
-const hasCellBorderAt = (r: number, c: number): boolean => {
-  if (r < 0 || c < 0 || r >= doc.value.rowCount || c >= doc.value.colCount) return false;
-  const m = findMergeCovering(doc.value.merges, r, c);
-  const tr = m ? m.startRow : r;
-  const tc = m ? m.startCol : c;
-  const cell = doc.value.cells[cellKey(tr, tc)];
-  return cell?.style?.border !== false;
-};
-
-const getCellTdStyle = (r: number, c: number, style: CellStyle) => {
-  const baseH = doc.value.rowHeights[r] || 26;
+const cellRenderGrid = computed<CachedCellRender[]>(() => {
+  if (!hasActiveReport.value) return [];
+  const d = doc.value;
+  const rowCount = d.rowCount;
+  const colCount = d.colCount;
+  const cells = d.cells;
+  const rowHeights = d.rowHeights;
+  const { map: mMap, hidden: mHidden } = mergeIndex.value;
   const isPreview = viewMode.value === 'preview';
-  const h = isPreview ? Math.max(32, Math.round(baseH * 1.22)) : baseH;
-  const baseFont = style.fontSize || 12;
-  const fontSize = isPreview ? (baseFont >= 15 ? baseFont + 2 : baseFont + 1) : baseFont;
+  const showSource = !isPreview && showFormulasInDesign.value;
+  const evCells = evalResult.value?.cells;
+  const staticCells = staticPreviewMap.value;
 
-  const { rowspan, colspan } = getMergeSpan(r, c);
-  const hasBorder = style.border !== false;
-  const solidEdge = '1px solid #475569';
-  const dashedEdge = '1px dashed #cbd5e1';
+  const solidEdge = '1px solid #334155';
+  const dashedEdge = '1px dashed #94a3b8';
 
-  let borderTop = 'none';
-  let borderRight = 'none';
-  let borderBottom = 'none';
-  let borderLeft = 'none';
-
-  if (hasBorder) {
-    borderRight = solidEdge;
-    borderBottom = solidEdge;
-
-    let topNeedsBorder = r === 0;
-    if (!topNeedsBorder) {
-      for (let cc = c; cc < c + colspan; cc++) {
-        if (!hasCellBorderAt(r - 1, cc)) {
-          topNeedsBorder = true;
-          break;
-        }
-      }
-    }
-    if (topNeedsBorder) borderTop = solidEdge;
-
-    let leftNeedsBorder = c === 0;
-    if (!leftNeedsBorder) {
-      for (let rr = r; rr < r + rowspan; rr++) {
-        if (!hasCellBorderAt(rr, c - 1)) {
-          leftNeedsBorder = true;
-          break;
-        }
-      }
-    }
-    if (leftNeedsBorder) borderLeft = solidEdge;
-  } else if (!isPreview) {
-    if (r === 0) borderTop = dashedEdge;
-    if (c === 0) borderLeft = dashedEdge;
-
-    let rightAdjHasBorder = false;
-    for (let rr = r; rr < r + rowspan; rr++) {
-      if (hasCellBorderAt(rr, c + colspan)) {
-        rightAdjHasBorder = true;
-        break;
-      }
-    }
-    borderRight = rightAdjHasBorder ? 'none' : dashedEdge;
-
-    let bottomAdjHasBorder = false;
-    for (let cc = c; cc < c + colspan; cc++) {
-      if (hasCellBorderAt(r + rowspan, cc)) {
-        bottomAdjHasBorder = true;
-        break;
-      }
-    }
-    borderBottom = bottomAdjHasBorder ? 'none' : dashedEdge;
-  }
-
-  const isResizingRightEdge = !isPreview && activeResizingColIdx.value === c + colspan - 1;
-
-  return {
-    height: `${h}px`,
-    fontSize: `${fontSize}px`,
-    fontWeight: style.bold ? '700' : '400',
-    fontStyle: style.italic ? 'italic' : 'normal',
-    textAlign: style.align || 'center',
-    verticalAlign: style.vAlign || 'middle',
-    color: style.color || '#0f172a',
-    backgroundColor: style.bgColor || undefined,
-    borderTop,
-    borderRight,
-    borderBottom,
-    borderLeft,
-    boxShadow: isResizingRightEdge ? 'inset -2px 0 0 #0284c7' : undefined
+  const hasCellBorderFast = (rr: number, cc: number): boolean => {
+    if (rr < 0 || cc < 0 || rr >= rowCount || cc >= colCount) return false;
+    const k = cellKey(rr, cc);
+    const m = mMap.get(k);
+    const tk = m ? cellKey(m.startRow, m.startCol) : k;
+    return cells[tk]?.style?.border !== false;
   };
-};
+
+  const result: CachedCellRender[] = new Array(rowCount * colCount);
+  for (let r = 0; r < rowCount; r++) {
+    const baseH = rowHeights[r] || 26;
+    const h = isPreview ? Math.max(32, Math.round(baseH * 1.22)) : Math.round(baseH);
+    const rowOffset = r * colCount;
+
+    for (let c = 0; c < colCount; c++) {
+      const k = cellKey(r, c);
+      if (mHidden.has(k)) {
+        result[rowOffset + c] = {
+          hidden: true,
+          rowspan: 1,
+          colspan: 1,
+          endCol: c,
+          text: '',
+          isError: false,
+          isFormula: false,
+          title: '',
+          tdStyle: {}
+        };
+        continue;
+      }
+
+      const m = mMap.get(k);
+      const rowspan = m && m.startRow === r && m.startCol === c ? m.endRow - m.startRow + 1 : 1;
+      const colspan = m && m.startRow === r && m.startCol === c ? m.endCol - m.startCol + 1 : 1;
+
+      const rawCell = cells[k];
+      const raw = rawCell?.raw ?? '';
+      let style: CellStyle = rawCell?.style
+        ? { border: true, fontSize: 12, align: 'center', vAlign: 'middle', ...rawCell.style }
+        : { border: true, fontSize: 12, align: 'center', vAlign: 'middle' };
+
+      let text: string;
+      let isError = false;
+      let isFormula = raw.startsWith('=');
+      let title = raw;
+
+      if (showSource) {
+        text = raw;
+      } else {
+        const ev = evCells?.[k] || staticCells[k];
+        if (ev) {
+          text = ev.displayText;
+          isError = Boolean(ev.error);
+          isFormula = ev.isFormula;
+          title = ev.error ? `公式错误 ${ev.error}\n公式: ${ev.raw}` : (ev.isFormula ? `公式: ${ev.raw}` : ev.displayText);
+          style = ev.style;
+        } else {
+          text = isFormula ? '--' : raw;
+        }
+      }
+
+      const baseFont = style.fontSize || 12;
+      const fontSize = isPreview ? (baseFont >= 15 ? baseFont + 2 : baseFont + 1) : baseFont;
+      const hasBorder = style.border !== false;
+
+      let borderTop = 'none';
+      let borderRight = 'none';
+      let borderBottom = 'none';
+      let borderLeft = 'none';
+
+      if (hasBorder) {
+        borderRight = solidEdge;
+        borderBottom = solidEdge;
+
+        let topNeedsBorder = r === 0;
+        if (!topNeedsBorder) {
+          for (let cc = c; cc < c + colspan; cc++) {
+            if (!hasCellBorderFast(r - 1, cc)) {
+              topNeedsBorder = true;
+              break;
+            }
+          }
+        }
+        if (topNeedsBorder) borderTop = solidEdge;
+
+        let leftNeedsBorder = c === 0;
+        if (!leftNeedsBorder) {
+          for (let rr = r; rr < r + rowspan; rr++) {
+            if (!hasCellBorderFast(rr, c - 1)) {
+              leftNeedsBorder = true;
+              break;
+            }
+          }
+        }
+        if (leftNeedsBorder) borderLeft = solidEdge;
+      } else if (!isPreview) {
+        if (r === 0) borderTop = dashedEdge;
+        if (c === 0) borderLeft = dashedEdge;
+
+        let rightAdjHasBorder = false;
+        for (let rr = r; rr < r + rowspan; rr++) {
+          if (hasCellBorderFast(rr, c + colspan)) {
+            rightAdjHasBorder = true;
+            break;
+          }
+        }
+        borderRight = rightAdjHasBorder ? 'none' : dashedEdge;
+
+        let bottomAdjHasBorder = false;
+        for (let cc = c; cc < c + colspan; cc++) {
+          if (hasCellBorderFast(r + rowspan, cc)) {
+            bottomAdjHasBorder = true;
+            break;
+          }
+        }
+        borderBottom = bottomAdjHasBorder ? 'none' : dashedEdge;
+      }
+
+      result[rowOffset + c] = {
+        hidden: false,
+        rowspan,
+        colspan,
+        endCol: c + colspan - 1,
+        text,
+        isError,
+        isFormula,
+        title,
+        tdStyle: {
+          height: `${h}px`,
+          fontSize: `${fontSize}px`,
+          fontWeight: style.bold ? '700' : '400',
+          fontStyle: style.italic ? 'italic' : 'normal',
+          textAlign: style.align || 'center',
+          verticalAlign: style.vAlign || 'middle',
+          color: style.color || '#000000',
+          backgroundColor: style.bgColor || undefined,
+          borderTop,
+          borderRight,
+          borderBottom,
+          borderLeft
+        }
+      };
+    }
+  }
+  return result;
+});
 
 const dragBadgeText = computed<string>(() => {
   if (isDraggingMoveCells.value && moveHoverTarget.value) {
@@ -1554,7 +1665,7 @@ const dragBadgeText = computed<string>(() => {
 
 // 键盘快捷键
 const onGridKeyDown = (e: KeyboardEvent) => {
-  if (viewMode.value !== 'design') return;
+  if (!hasActiveReport.value || viewMode.value !== 'design') return;
   const tag = (e.target as HTMLElement)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -1695,6 +1806,7 @@ const ensureEvaluatedMap = (): Record<string, EvaluatedCell> => {
 };
 
 const handleExportExcel = () => {
+  if (!hasActiveReport.value) return;
   exportReportToExcelXml(
     doc.value,
     ensureEvaluatedMap(),
@@ -1703,6 +1815,7 @@ const handleExportExcel = () => {
 };
 
 const handleExportCsv = () => {
+  if (!hasActiveReport.value) return;
   exportReportToCsv(
     doc.value,
     ensureEvaluatedMap(),
@@ -1710,17 +1823,84 @@ const handleExportCsv = () => {
   );
 };
 
+const buildReportPrintDocument = (): ScadaPrintDocument => {
+  const rDoc = doc.value;
+  const grid = cellRenderGrid.value;
+  const rowCount = Math.max(0, rDoc.rowCount || 0);
+  const colCount = Math.max(1, rDoc.colCount || 1);
+
+  const rawWidths = Array.from({ length: colCount }, (_, c) => Math.max(24, Number(rDoc.colWidths?.[c]) || 80));
+  const totalW = rawWidths.reduce((sum, w) => sum + w, 0) || 1;
+  const reportColWidthsPct = rawWidths.map((w) => (w / totalW) * 100);
+
+  const reportRows: ScadaPrintReportRow[] = [];
+  for (let r = 0; r < rowCount; r++) {
+    const rowCells: ScadaPrintReportCell[] = [];
+    const rowOffset = r * colCount;
+    const rawH = Math.max(20, Math.round(Number(rDoc.rowHeights?.[r]) || 28));
+
+    for (let c = 0; c < colCount; c++) {
+      const cell = grid[rowOffset + c];
+      if (!cell || cell.hidden) continue;
+
+      const s = cell.tdStyle || {};
+      const styles: string[] = [];
+      if (s.fontSize) styles.push(`font-size:${s.fontSize}`);
+      if (s.fontWeight) styles.push(`font-weight:${s.fontWeight}`);
+      if (s.fontStyle && s.fontStyle !== 'normal') styles.push(`font-style:${s.fontStyle}`);
+      if (s.textAlign) styles.push(`text-align:${s.textAlign}`);
+      if (s.verticalAlign) styles.push(`vertical-align:${s.verticalAlign}`);
+      if (s.color) styles.push(`color:${s.color}`);
+      if (s.backgroundColor) styles.push(`background-color:${s.backgroundColor}`);
+      if (s.borderTop) styles.push(`border-top:${s.borderTop}`);
+      if (s.borderRight) styles.push(`border-right:${s.borderRight}`);
+      if (s.borderBottom) styles.push(`border-bottom:${s.borderBottom}`);
+      if (s.borderLeft) styles.push(`border-left:${s.borderLeft}`);
+
+      rowCells.push({
+        text: cell.text || '',
+        rowspan: cell.rowspan || 1,
+        colspan: cell.colspan || 1,
+        styleText: styles.length > 0 ? `${styles.join(';')};` : '',
+        isError: cell.isError
+      });
+    }
+
+    reportRows.push({
+      rowIndex: r,
+      heightPx: rawH,
+      cells: rowCells
+    });
+  }
+
+  return {
+    title: rDoc.name || '综合运行报表',
+    subtitle: `统计时段: ${effectiveWindow.value.periodLabel} · 规格: ${rowCount} 行 × ${colCount} 列`,
+    metaLeft: `报表周期类型: ${rDoc.periodType || 'custom'}`,
+    kind: 'report',
+    reportColWidthsPct,
+    reportRows,
+    emptyText: '当前报表无有效单元格内容'
+  };
+};
+
 const handlePrint = () => {
+  if (!hasActiveReport.value) return;
+  const title = `报表打印 - ${doc.value.name || '综合报表'}`;
+  const openPrint = () => {
+    const printDoc = buildReportPrintDocument();
+    requestScadaPrint({ title, landscape: true, document: printDoc });
+  };
   if (viewMode.value !== 'preview') {
     viewMode.value = 'preview';
-    nextTick(() => window.print());
+    nextTick(openPrint);
   } else {
-    window.print();
+    openPrint();
   }
 };
 
 // ============================================================================
-// 10. 生命周期（仅扫描磁盘报表，绝不自动写入磁盘，也绝不自动召唤数据）
+// 10. 生命周期（仅扫描磁盘报表，绝不自动生成或加载不存在的报表，也绝不自动召唤数据）
 // ============================================================================
 onMounted(async () => {
   isDisposed = false;
@@ -1736,14 +1916,7 @@ onMounted(async () => {
   if (diskReports.value.length > 0) {
     loadDiskReportIntoWorkspace(diskReports.value[0], true);
   } else {
-    // 磁盘暂无已保存报表时，仅在内存展示一份待保存示例模板，默认进入预览模式且不自动查询数据
-    const draft = buildStarterTemplate('yc-hourly', scadaFacilities.value || []);
-    draft.name = '默认运行日报(未保存草稿)';
-    doc.value = draft;
-    savedDiskName.value = null;
-    isDirty.value = true;
-    evalResult.value = null;
-    viewMode.value = 'preview';
+    clearWorkspaceToEmpty();
   }
 });
 
@@ -1765,12 +1938,12 @@ onBeforeUnmount(() => {
     @keydown="onGridKeyDown"
     :class="[
       isEmbedded
-        ? 'w-full h-full bg-[#f4efe4] text-slate-900 flex flex-col font-sans select-none overflow-hidden text-sm focus:outline-none'
-        : 'fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex flex-col select-none p-1 md:p-2 focus:outline-none'
+        ? 'w-full h-full bg-[#f4efe4] text-black flex flex-col font-sans select-none overflow-hidden text-sm focus:outline-none'
+        : 'fixed inset-0 z-50 bg-slate-950/75 flex flex-col select-none p-1 md:p-2 focus:outline-none'
     ]"
   >
     <div
-      class="w-full h-full bg-[#f4efe4] text-slate-900 flex flex-col font-sans select-none overflow-hidden text-sm"
+      class="w-full h-full bg-[#f4efe4] text-black flex flex-col font-sans select-none overflow-hidden text-sm"
       :class="{ 'rounded-lg shadow-2xl border-2 border-[#8c826d]': !isEmbedded }"
     >
       <!-- 非嵌入模式窗口头 -->
@@ -1778,11 +1951,11 @@ onBeforeUnmount(() => {
         v-if="!isEmbedded"
         class="h-10 bg-[#ebe4d4] border-b border-[#b8ad96] px-4 flex items-center justify-between shrink-0 print:hidden"
       >
-        <div class="flex items-center gap-2 font-bold text-slate-900 text-[15px]">
+        <div class="flex items-center gap-2 font-bold text-black text-[15px]">
           <FileSpreadsheet class="w-4 h-4 text-emerald-700" />
           <span>PRS-7000 自由报表系统</span>
         </div>
-        <button @click="emit('close')" class="p-1 rounded hover:bg-[#ded5c0] text-slate-700 cursor-pointer">
+        <button @click="emit('close')" class="p-1 rounded hover:bg-[#ded5c0] text-black cursor-pointer">
           <X class="w-4 h-4" />
         </button>
       </div>
@@ -1796,7 +1969,7 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center gap-1.5">
             <button
               @click="showSidebar = !showSidebar"
-              class="h-8 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-slate-800 flex items-center gap-1 text-[12px] cursor-pointer"
+              class="h-8 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-black flex items-center gap-1 text-[12px] cursor-pointer"
             >
               <PanelLeftClose v-if="showSidebar" class="w-4 h-4" />
               <PanelLeftOpen v-else class="w-4 h-4" />
@@ -1807,16 +1980,18 @@ onBeforeUnmount(() => {
             <div class="flex items-center border border-[#8c826d] bg-white">
               <button
                 @click="viewMode = 'preview'"
-                class="h-7 px-2.5 text-[12.5px] font-bold flex items-center gap-1 cursor-pointer border-r border-[#cfc5b0]"
-                :class="viewMode === 'preview' ? 'bg-sky-700 text-white' : 'text-slate-800 hover:bg-[#ebe4d4]'"
+                :disabled="!hasActiveReport"
+                class="h-7 px-2.5 text-[12.5px] font-bold flex items-center gap-1 cursor-pointer border-r border-[#cfc5b0] disabled:opacity-45"
+                :class="viewMode === 'preview' ? 'bg-sky-700 text-white' : 'text-black hover:bg-[#ebe4d4]'"
               >
                 <FileSpreadsheet class="w-3.5 h-3.5" />
                 <span>运行预览</span>
               </button>
               <button
                 @click="viewMode = 'design'"
-                class="h-7 px-2.5 text-[12.5px] font-bold flex items-center gap-1 cursor-pointer"
-                :class="viewMode === 'design' ? 'bg-amber-600 text-white' : 'text-slate-800 hover:bg-[#ebe4d4]'"
+                :disabled="!hasActiveReport"
+                class="h-7 px-2.5 text-[12.5px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                :class="viewMode === 'design' ? 'bg-amber-600 text-white' : 'text-black hover:bg-[#ebe4d4]'"
               >
                 <Pencil class="w-3.5 h-3.5" />
                 <span>设计编辑</span>
@@ -1833,16 +2008,16 @@ onBeforeUnmount(() => {
                 :key="p.id"
                 @click="periodMode = p.id as any"
                 class="h-7 px-2.5 text-[12px] cursor-pointer border-r last:border-r-0 border-[#dcd3bf]"
-                :class="periodMode === p.id ? 'bg-sky-700 text-white font-bold' : 'text-slate-700 hover:bg-[#ebe4d4]'"
+                :class="periodMode === p.id ? 'bg-sky-700 text-white font-bold' : 'text-black hover:bg-[#ebe4d4]'"
               >
                 {{ p.label }}
               </button>
             </div>
 
-            <div class="flex items-center gap-1 h-8 px-2 bg-white border border-[#b8ad96] text-[12px]">
-              <Calendar class="w-3.5 h-3.5 text-slate-500 shrink-0" />
-              <input v-if="periodMode === 'daily'" type="date" v-model="selectedDate" class="font-mono focus:outline-none cursor-pointer" />
-              <input v-else type="month" v-model="selectedMonth" class="font-mono focus:outline-none cursor-pointer" />
+            <div class="flex items-center gap-1 h-8 px-2 bg-white border border-[#b8ad96] text-[12px] text-black">
+              <Calendar class="w-3.5 h-3.5 text-slate-900 shrink-0" />
+              <input v-if="periodMode === 'daily'" type="date" v-model="selectedDate" class="font-mono text-black focus:outline-none cursor-pointer" />
+              <input v-else type="month" v-model="selectedMonth" class="font-mono text-black focus:outline-none cursor-pointer" />
             </div>
           </div>
 
@@ -1851,8 +2026,7 @@ onBeforeUnmount(() => {
             <button
               @click="toggleDocsModal"
               class="h-8 px-2.5 border text-[12px] font-bold cursor-pointer flex items-center gap-1"
-              :class="showDocsModal ? 'bg-emerald-700 hover:bg-emerald-800 border-emerald-900 text-white' : 'bg-[#f2eee3] hover:bg-[#e4dcce] border-[#b8ad96] text-slate-900'"
-              title="打开可拖拽函数说明提示框"
+              :class="showDocsModal ? 'bg-emerald-700 hover:bg-emerald-800 border-emerald-900 text-white' : 'bg-[#f2eee3] hover:bg-[#e4dcce] border-[#b8ad96] text-black'"
             >
               <BookOpen class="w-3.5 h-3.5" :class="showDocsModal ? 'text-white' : 'text-emerald-700'" />
               <span>函数说明</span>
@@ -1860,9 +2034,8 @@ onBeforeUnmount(() => {
 
             <button
               @click="summonReportData"
-              :disabled="isCalculating"
-              class="h-8 px-3.5 bg-sky-700 hover:bg-sky-800 active:bg-sky-900 border border-sky-950 text-white text-[13px] font-bold cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-              title="点击查询历史测点采样数据并计算全表"
+              :disabled="!hasActiveReport || isCalculating"
+              class="h-8 px-3.5 bg-sky-700 hover:bg-sky-800 active:bg-sky-900 border border-sky-950 text-white text-[13px] font-bold cursor-pointer flex items-center gap-1.5 disabled:opacity-45"
             >
               <Play v-if="!isCalculating" class="w-3.5 h-3.5 fill-current" />
               <RefreshCw v-else class="w-3.5 h-3.5 animate-spin" />
@@ -1880,8 +2053,7 @@ onBeforeUnmount(() => {
 
             <button
               @click="openNewReportDialog"
-              class="h-8 px-2.5 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-slate-900 text-[12px] font-medium cursor-pointer flex items-center gap-1"
-              title="在内存中新建报表草稿（保存后写入磁盘）"
+              class="h-8 px-2.5 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-black text-[12px] font-medium cursor-pointer flex items-center gap-1"
             >
               <FilePlus2 class="w-3.5 h-3.5 text-emerald-700" />
               <span>新建报表</span>
@@ -1889,10 +2061,9 @@ onBeforeUnmount(() => {
 
             <button
               @click="handleSaveReportToDisk"
-              :disabled="isSavingDisk"
-              class="h-8 px-2.5 border text-[12px] font-bold cursor-pointer flex items-center gap-1"
-              :class="isDirty || !savedDiskName ? 'bg-emerald-700 hover:bg-emerald-800 border-emerald-900 text-white' : 'bg-[#f2eee3] hover:bg-[#e4dcce] border-[#b8ad96] text-slate-900'"
-              title="将当前报表持久化保存到磁盘"
+              :disabled="!hasActiveReport || isSavingDisk"
+              class="h-8 px-2.5 border text-[12px] font-bold cursor-pointer flex items-center gap-1 disabled:opacity-45"
+              :class="hasActiveReport && (isDirty || !savedDiskName) ? 'bg-emerald-700 hover:bg-emerald-800 border-emerald-900 text-white' : 'bg-[#f2eee3] hover:bg-[#e4dcce] border-[#b8ad96] text-black'"
             >
               <Save class="w-3.5 h-3.5" />
               <span>{{ isSavingDisk ? '保存中...' : '保存报表' }}</span>
@@ -1900,8 +2071,8 @@ onBeforeUnmount(() => {
 
             <button
               @click="handleExportExcel"
-              class="h-8 px-2.5 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-slate-900 text-[12px] font-medium cursor-pointer flex items-center gap-1"
-              title="导出保留合并单元格与居中样式的 .xls 表格"
+              :disabled="!hasActiveReport"
+              class="h-8 px-2.5 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-black text-[12px] font-medium cursor-pointer flex items-center gap-1 disabled:opacity-45"
             >
               <Download class="w-3.5 h-3.5 text-emerald-700" />
               <span>导出XLS</span>
@@ -1909,16 +2080,18 @@ onBeforeUnmount(() => {
 
             <button
               @click="handleExportCsv"
-              class="h-8 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-slate-800 text-[12px] cursor-pointer"
+              :disabled="!hasActiveReport"
+              class="h-8 px-2 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-black text-[12px] cursor-pointer disabled:opacity-45"
             >
               CSV
             </button>
 
             <button
               @click="handlePrint"
-              class="h-8 px-2.5 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-slate-900 text-[12px] font-medium cursor-pointer flex items-center gap-1"
+              :disabled="!hasActiveReport"
+              class="h-8 px-2.5 bg-[#f2eee3] hover:bg-[#e4dcce] border border-[#b8ad96] text-black text-[12px] font-medium cursor-pointer flex items-center gap-1 disabled:opacity-45"
             >
-              <Printer class="w-3.5 h-3.5 text-slate-700" />
+              <Printer class="w-3.5 h-3.5 text-black" />
               <span>打印</span>
             </button>
           </div>
@@ -1926,7 +2099,7 @@ onBeforeUnmount(() => {
 
         <!-- 第二行：设计态格式化工具栏 -->
         <div
-          v-if="viewMode === 'design'"
+          v-if="hasActiveReport && viewMode === 'design'"
           class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#d8ceb8] text-[12px]"
         >
           <div class="flex items-center border border-[#b8ad96] bg-white">
@@ -2011,7 +2184,7 @@ onBeforeUnmount(() => {
                 class="w-4 h-4 p-0 border-0 cursor-pointer bg-transparent"
               />
             </label>
-            <span class="text-slate-300">|</span>
+            <span class="text-[#9a8f79]">|</span>
             <label class="flex items-center gap-1 cursor-pointer" title="单元格填充背景色">
               <span class="text-[11px]">底</span>
               <input
@@ -2024,7 +2197,7 @@ onBeforeUnmount(() => {
             <button
               @click="toggleBorder"
               class="ml-1 px-1.5 py-0.5 text-[11px] border border-[#cfc5b0] cursor-pointer"
-              :class="activeCell.style?.border !== false ? 'bg-[#ebe4d4] font-bold' : 'bg-white text-slate-400'"
+              :class="activeCell.style?.border !== false ? 'bg-[#ebe4d4] font-bold text-black' : 'bg-white text-slate-900'"
             >
               框线
             </button>
@@ -2055,29 +2228,29 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="flex items-center border border-[#b8ad96] bg-white">
-            <button @click="fillDownOneOrTable" class="h-7 px-2 flex items-center gap-1 border-r border-[#dcd3bf] hover:bg-[#ebe4d4] cursor-pointer text-sky-800 font-medium">
+            <button @click="fillDownOneOrTable" class="h-7 px-2 flex items-center gap-1 border-r border-[#dcd3bf] hover:bg-[#ebe4d4] cursor-pointer text-sky-900 font-medium">
               <ArrowDownToLine class="w-3.5 h-3.5" /><span>向下填充</span>
             </button>
-            <button @click="fillRightOne" class="h-7 px-2 flex items-center gap-1 hover:bg-[#ebe4d4] cursor-pointer text-sky-800 font-medium">
+            <button @click="fillRightOne" class="h-7 px-2 flex items-center gap-1 hover:bg-[#ebe4d4] cursor-pointer text-sky-900 font-medium">
               <ArrowRightToLine class="w-3.5 h-3.5" /><span>向右填充</span>
             </button>
           </div>
 
-          <label class="flex items-center gap-1 px-2 h-7 bg-white border border-[#b8ad96] cursor-pointer ml-auto">
+          <label class="flex items-center gap-1 px-2 h-7 bg-white border border-[#b8ad96] cursor-pointer ml-auto text-black">
             <input type="checkbox" v-model="showFormulasInDesign" class="accent-sky-700 cursor-pointer" />
             <span>显示公式源码</span>
           </label>
         </div>
 
-        <!-- 第三行：公式编辑栏 (设计态) / 报表文件名与召唤提示栏 (预览态) -->
+        <!-- 第三行：公式编辑栏 (设计态) / 报表名称栏 (预览态) -->
         <div
-          v-if="viewMode === 'design'"
+          v-if="hasActiveReport && viewMode === 'design'"
           class="flex items-center gap-1.5 pt-1 border-t border-[#d8ceb8]"
         >
-          <div class="h-7 w-20 bg-white border border-[#b8ad96] flex items-center justify-center font-mono font-bold text-slate-800 text-[12px] shrink-0">
+          <div class="h-7 w-20 bg-white border border-[#b8ad96] flex items-center justify-center font-mono font-bold text-black text-[12px] shrink-0">
             {{ activeCoordLabel }}
           </div>
-          <div class="h-7 px-2 bg-[#ebe4d4] border border-[#b8ad96] flex items-center font-serif italic font-bold text-sky-800 shrink-0">
+          <div class="h-7 px-2 bg-[#ebe4d4] border border-[#b8ad96] flex items-center font-serif italic font-bold text-sky-900 shrink-0">
             fx
           </div>
           <input
@@ -2085,60 +2258,23 @@ onBeforeUnmount(() => {
             v-model="formulaBarText"
             @keydown.enter.prevent="commitFormulaBar"
             @blur="commitFormulaBar"
-            placeholder='输入文本、数值或规范公式，如 =YC(62000001, "@ROW") 或 =SUM(B4:B27)'
-            class="flex-1 h-7 px-2.5 bg-white border border-[#b8ad96] font-mono text-[12.5px] text-slate-950 focus:outline-none focus:border-sky-700"
+            placeholder='=YC(62000001, "@ROW")'
+            class="flex-1 h-7 px-2.5 bg-white border border-[#b8ad96] font-mono text-[12.5px] text-black placeholder:text-slate-600 focus:outline-none focus:border-sky-700"
           />
-          <span class="text-[11px] text-slate-500 hidden xl:inline shrink-0">
-            提示: 拖拽选区右下角蓝点自动递推；按住选区左上角移动柄或 Alt+拖拽 可拖动单元格
-          </span>
+          <div v-if="errorNotice" class="flex items-center gap-1.5 text-[12px] font-medium text-rose-700 shrink-0">
+            <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+            <span>{{ errorNotice }}</span>
+            <button @click="errorNotice = ''" class="text-black cursor-pointer"><X class="w-3 h-3" /></button>
+          </div>
         </div>
 
         <div
-          v-else-if="viewMode === 'preview'"
-          class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#d8ceb8] text-[12px]"
+          v-else-if="errorNotice"
+          class="flex items-center gap-1.5 pt-1 border-t border-[#d8ceb8] text-[12px] font-medium text-rose-700"
         >
-          <div class="flex items-center gap-2 flex-wrap">
-            <div class="flex items-center gap-1.5 bg-white border border-[#b8ad96] px-2 h-7">
-              <span class="text-slate-500">当前报表:</span>
-              <template v-if="renamingTargetName === '__CURRENT__'">
-                <input
-                  v-model="renameInputText"
-                  @keyup.enter="confirmRename"
-                  @keyup.esc="cancelRename"
-                  class="w-44 h-5 px-1 border border-sky-600 text-slate-900 font-bold focus:outline-none"
-                />
-                <button @click="confirmRename" class="text-emerald-700 cursor-pointer" title="确认重命名"><Check class="w-3.5 h-3.5" /></button>
-                <button @click="cancelRename" class="text-slate-500 cursor-pointer" title="取消"><X class="w-3.5 h-3.5" /></button>
-              </template>
-              <template v-else>
-                <strong class="text-slate-900">{{ doc.name }}</strong>
-                <span
-                  class="px-1.5 py-0.2 text-[10.5px] border"
-                  :class="savedDiskName ? (isDirty ? 'bg-amber-50 border-amber-300 text-amber-800' : 'bg-emerald-50 border-emerald-300 text-emerald-800') : 'bg-slate-100 border-slate-300 text-slate-600'"
-                >
-                  {{ savedDiskName ? (isDirty ? '已修改(待保存)' : '已存磁盘') : '内存草稿(未存磁盘)' }}
-                </span>
-                <button @click="startRename('__CURRENT__', doc.name)" class="text-sky-700 hover:text-sky-900 cursor-pointer" title="重命名当前报表">
-                  <Edit3 class="w-3.5 h-3.5" />
-                </button>
-              </template>
-            </div>
-
-            <div class="flex items-center gap-2 font-medium">
-              <template v-if="errorNotice">
-                <AlertTriangle class="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                <span class="text-rose-700">{{ errorNotice }}</span>
-              </template>
-              <template v-else-if="statusNotice">
-                <span class="text-sky-800">{{ statusNotice }}</span>
-              </template>
-              <template v-else-if="!evalResult">
-                <span class="text-amber-800 bg-amber-50 border border-amber-300 px-2 py-0.5">
-                  未召唤数据，请点击「召唤数据」查询历史数据
-                </span>
-              </template>
-            </div>
-          </div>
+          <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+          <span>{{ errorNotice }}</span>
+          <button @click="errorNotice = ''" class="text-black cursor-pointer"><X class="w-3 h-3" /></button>
         </div>
       </div>
 
@@ -2162,14 +2298,14 @@ onBeforeUnmount(() => {
             <button
               @click="sidebarTab = 'reports'"
               class="flex-1 cursor-pointer border-r border-[#b8ad96]"
-              :class="sidebarTab === 'reports' ? 'bg-[#f7f4eb] text-sky-800 border-t-2 border-t-sky-700' : 'text-slate-700 hover:bg-[#ddd4be]'"
+              :class="sidebarTab === 'reports' ? 'bg-[#f7f4eb] text-sky-900 border-t-2 border-t-sky-700' : 'text-black hover:bg-[#ddd4be]'"
             >
               磁盘报表
             </button>
             <button
               @click="sidebarTab = 'wizard'"
               class="flex-1 cursor-pointer"
-              :class="sidebarTab === 'wizard' ? 'bg-[#f7f4eb] text-sky-800 border-t-2 border-t-sky-700' : 'text-slate-700 hover:bg-[#ddd4be]'"
+              :class="sidebarTab === 'wizard' ? 'bg-[#f7f4eb] text-sky-900 border-t-2 border-t-sky-700' : 'text-black hover:bg-[#ddd4be]'"
             >
               测点与函数向导
             </button>
@@ -2188,15 +2324,15 @@ onBeforeUnmount(() => {
 
             <!-- 已保存磁盘报表列表 -->
             <div>
-              <div class="font-bold text-slate-900 mb-1.5 flex items-center justify-between">
-                <span>已保存报表 ({{ diskReports.length }})</span>
+              <div class="font-bold text-black mb-1.5 flex items-center justify-between">
+                <span>磁盘报表 ({{ diskReports.length }})</span>
               </div>
 
               <div v-if="diskReports.length > 0" class="space-y-1.5">
                 <div
                   v-for="rp in diskReports"
                   :key="rp.name"
-                  class="p-2 bg-white border transition-colors"
+                  class="p-2 bg-white border"
                   :class="savedDiskName === rp.name ? 'border-sky-700 bg-sky-50/50' : 'border-[#b8ad96] hover:border-sky-500'"
                 >
                   <!-- 行内重命名编辑 -->
@@ -2205,10 +2341,10 @@ onBeforeUnmount(() => {
                       v-model="renameInputText"
                       @keyup.enter="confirmRename"
                       @keyup.esc="cancelRename"
-                      class="flex-1 h-6 px-1.5 border border-sky-700 bg-white text-[12px] focus:outline-none"
+                      class="flex-1 h-6 px-1.5 border border-sky-700 bg-white text-[12px] text-black focus:outline-none"
                     />
                     <button @click="confirmRename" class="p-1 bg-emerald-700 text-white cursor-pointer" title="确认"><Check class="w-3 h-3" /></button>
-                    <button @click="cancelRename" class="p-1 bg-slate-200 text-slate-700 cursor-pointer" title="取消"><X class="w-3 h-3" /></button>
+                    <button @click="cancelRename" class="p-1 bg-slate-200 text-black cursor-pointer" title="取消"><X class="w-3 h-3" /></button>
                   </div>
 
                   <!-- 删除行内二次确认 -->
@@ -2216,36 +2352,36 @@ onBeforeUnmount(() => {
                     <span class="text-rose-700 font-bold truncate">确认删除「{{ rp.name }}」？</span>
                     <div class="flex items-center gap-1 shrink-0">
                       <button @click="confirmDeleteDiskReport(rp.name)" class="px-2 py-0.5 bg-rose-600 text-white cursor-pointer">删除</button>
-                      <button @click="pendingDeleteName = null" class="px-2 py-0.5 bg-slate-200 text-slate-800 cursor-pointer">取消</button>
+                      <button @click="pendingDeleteName = null" class="px-2 py-0.5 bg-slate-200 text-black cursor-pointer">取消</button>
                     </div>
                   </div>
 
                   <!-- 正常列表条目 -->
                   <div v-else class="flex items-center justify-between gap-1.5">
                     <div @click="loadDiskReportIntoWorkspace(rp, true)" class="flex-1 min-w-0 cursor-pointer" title="点击查看此报表">
-                      <div class="font-bold text-slate-900 truncate">{{ rp.name }}</div>
-                      <div class="text-[10.5px] font-mono text-slate-500 truncate">
+                      <div class="font-bold text-black truncate">{{ rp.name }}</div>
+                      <div class="text-[10.5px] font-mono text-slate-900 truncate">
                         {{ rp.rowCount }} 行 × {{ rp.colCount }} 列
                       </div>
                     </div>
                     <div class="flex items-center gap-0.5 shrink-0">
                       <button
                         @click="loadDiskReportIntoWorkspace(rp, false); viewMode = 'design'"
-                        class="p-1 text-slate-500 hover:text-amber-700 cursor-pointer"
+                        class="p-1 text-slate-900 hover:text-amber-700 cursor-pointer"
                         title="打开并设计编辑"
                       >
                         <Pencil class="w-3.5 h-3.5" />
                       </button>
                       <button
                         @click="startRename(rp.name, rp.name)"
-                        class="p-1 text-slate-500 hover:text-sky-700 cursor-pointer"
+                        class="p-1 text-slate-900 hover:text-sky-700 cursor-pointer"
                         title="重命名报表"
                       >
                         <Edit3 class="w-3.5 h-3.5" />
                       </button>
                       <button
                         @click="pendingDeleteName = rp.name"
-                        class="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        class="p-1 text-slate-900 hover:text-rose-600 cursor-pointer"
                         title="删除磁盘报表"
                       >
                         <Trash2 class="w-3.5 h-3.5" />
@@ -2255,9 +2391,8 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <div v-else class="py-6 px-3 text-center text-slate-500 text-[11.5px] bg-white/70 border border-dashed border-[#cfc5b0]">
-                暂无已保存的磁盘报表。<br />
-                点击顶部“保存报表”即可将当前设计写入磁盘。
+              <div v-else class="py-6 px-3 text-center text-slate-900 font-medium text-[12px] bg-white border border-dashed border-[#b8ad96]">
+                暂无磁盘报表
               </div>
             </div>
           </div>
@@ -2265,44 +2400,44 @@ onBeforeUnmount(() => {
           <!-- Tab 2：测点与取数函数向导 -->
           <div v-else class="flex-1 flex flex-col min-h-0">
             <div class="p-2 bg-[#efe9da] border-b border-[#cfc5b0] flex flex-col gap-1.5 shrink-0 text-[12px]">
-              <div class="font-bold text-slate-900 flex items-center justify-between">
+              <div class="font-bold text-black flex items-center justify-between">
                 <span>1. 选择规范函数 (目标: {{ activeCoordLabel }})</span>
-                <button @click="openDocsModal" class="text-[11px] text-emerald-700 hover:underline cursor-pointer">
+                <button @click="openDocsModal" class="text-[11px] text-emerald-800 font-bold hover:underline cursor-pointer">
                   函数说明书
                 </button>
               </div>
               <select
                 v-model="selectedWizardFunc"
-                class="h-7 px-2 bg-white border border-[#b8ad96] font-mono text-[11.5px] text-slate-900 focus:outline-none cursor-pointer"
+                class="h-7 px-2 bg-white border border-[#b8ad96] font-mono text-[11.5px] text-black focus:outline-none cursor-pointer"
               >
                 <option v-for="fn in WIZARD_FUNCTIONS" :key="fn.id" :value="fn.id">{{ fn.label }}</option>
               </select>
-              <div class="text-[11px] text-slate-600">
+              <div class="text-[11px] text-slate-950">
                 {{ WIZARD_FUNCTIONS.find(f => f.id === selectedWizardFunc)?.desc }}
               </div>
 
               <div v-if="selectedWizardFunc === 'YC_TIME'" class="flex items-center gap-1.5">
-                <span class="text-slate-600 shrink-0">指定时刻:</span>
-                <input v-model="wizardTimeArg" placeholder="12:00" class="flex-1 h-6 px-2 bg-white border border-[#b8ad96] font-mono text-[11.5px]" />
+                <span class="text-black font-medium shrink-0">指定时刻:</span>
+                <input v-model="wizardTimeArg" placeholder="12:00" class="flex-1 h-6 px-2 bg-white border border-[#b8ad96] font-mono text-[11.5px] text-black" />
               </div>
               <div v-if="selectedWizardFunc === 'LOAD_RATE'" class="flex items-center gap-1.5">
-                <span class="text-slate-600 shrink-0">额定容量/电流:</span>
-                <input v-model="wizardRatedCap" placeholder="500" class="flex-1 h-6 px-2 bg-white border border-[#b8ad96] font-mono text-[11.5px]" />
+                <span class="text-black font-medium shrink-0">额定容量/电流:</span>
+                <input v-model="wizardRatedCap" placeholder="500" class="flex-1 h-6 px-2 bg-white border border-[#b8ad96] font-mono text-[11.5px] text-black" />
               </div>
               <div v-if="selectedWizardFunc === 'PASS_RATE' || selectedWizardFunc === 'OVER_LIMIT_CNT'" class="flex items-center gap-1.5">
-                <span class="text-slate-600">下限:</span>
-                <input v-model="wizardLowLimit" class="w-16 h-6 px-1.5 bg-white border border-[#b8ad96] font-mono text-[11.5px]" />
-                <span class="text-slate-600">上限:</span>
-                <input v-model="wizardHighLimit" class="w-16 h-6 px-1.5 bg-white border border-[#b8ad96] font-mono text-[11.5px]" />
+                <span class="text-black font-medium">下限:</span>
+                <input v-model="wizardLowLimit" class="w-16 h-6 px-1.5 bg-white border border-[#b8ad96] font-mono text-[11.5px] text-black" />
+                <span class="text-black font-medium">上限:</span>
+                <input v-model="wizardHighLimit" class="w-16 h-6 px-1.5 bg-white border border-[#b8ad96] font-mono text-[11.5px] text-black" />
               </div>
             </div>
 
             <div class="p-1.5 bg-[#f4efe4] border-b border-[#cfc5b0] flex flex-col gap-1.5 shrink-0">
               <div class="flex items-center justify-between text-[11.5px]">
-                <span class="font-bold text-slate-800">2. 点击测点写入或生成日报/月报列</span>
+                <span class="font-bold text-black">2. 点击测点写入或生成列</span>
                 <button
                   @click="handleReloadConfig"
-                  class="text-sky-800 hover:underline flex items-center gap-0.5 cursor-pointer"
+                  class="text-sky-900 font-bold hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': isReloadingConfig }" />
                   <span>同步点表</span>
@@ -2317,7 +2452,7 @@ onBeforeUnmount(() => {
                   :key="tab.id"
                   @click="wizardCatFilter = tab.id as any"
                   class="flex-1 py-0.5 cursor-pointer border-r last:border-r-0 border-[#dcd3bf]"
-                  :class="wizardCatFilter === tab.id ? 'bg-sky-700 text-white font-bold' : 'text-slate-700 hover:bg-[#f2eee3]'"
+                  :class="wizardCatFilter === tab.id ? 'bg-sky-700 text-white font-bold' : 'text-black hover:bg-[#f2eee3]'"
                 >
                   {{ tab.label }}
                 </button>
@@ -2326,9 +2461,9 @@ onBeforeUnmount(() => {
                 <input
                   v-model="wizardSearch"
                   placeholder="搜索测点名 / ID / 设备..."
-                  class="w-full h-7 pl-6 pr-2 bg-white border border-[#b8ad96] text-[12px] focus:outline-none focus:border-sky-700"
+                  class="w-full h-7 pl-6 pr-2 bg-white border border-[#b8ad96] text-[12px] text-black placeholder:text-slate-600 focus:outline-none focus:border-sky-700"
                 />
-                <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1.5" />
+                <Search class="w-3.5 h-3.5 text-slate-900 absolute left-2 top-1.5" />
               </div>
             </div>
 
@@ -2336,7 +2471,7 @@ onBeforeUnmount(() => {
               <div v-for="fac in wizardTree" :key="fac.id" class="mb-0.5">
                 <div
                   @click="toggleFacExpand(fac.id)"
-                  class="flex items-center gap-1 px-1.5 py-1 hover:bg-[#e8e1d1] cursor-pointer font-bold text-slate-900"
+                  class="flex items-center gap-1 px-1.5 py-1 hover:bg-[#e8e1d1] cursor-pointer font-bold text-black"
                 >
                   <ChevronDown v-if="expandedFacs.has(fac.id) || wizardSearch.trim()" class="w-3.5 h-3.5 shrink-0" />
                   <ChevronRight v-else class="w-3.5 h-3.5 shrink-0" />
@@ -2346,7 +2481,7 @@ onBeforeUnmount(() => {
                   <div v-for="bay in fac.bays" :key="bay.id">
                     <div
                       @click="toggleBayExpand(bay.id)"
-                      class="flex items-center gap-1 px-1.5 py-1 hover:bg-[#e8e1d1] cursor-pointer font-medium text-slate-800"
+                      class="flex items-center gap-1 px-1.5 py-1 hover:bg-[#e8e1d1] cursor-pointer font-medium text-black"
                     >
                       <ChevronDown v-if="expandedBays.has(bay.id) || wizardSearch.trim()" class="w-3.5 h-3.5 shrink-0" />
                       <ChevronRight v-else class="w-3.5 h-3.5 shrink-0" />
@@ -2356,7 +2491,7 @@ onBeforeUnmount(() => {
                       <div v-for="dev in bay.devices" :key="dev.id">
                         <div
                           @click="toggleDevExpand(dev.id)"
-                          class="flex items-center gap-1 px-1.5 py-0.5 hover:bg-[#e8e1d1] cursor-pointer text-slate-700"
+                          class="flex items-center gap-1 px-1.5 py-0.5 hover:bg-[#e8e1d1] cursor-pointer text-slate-950 font-medium"
                         >
                           <ChevronDown v-if="expandedDevs.has(dev.id) || wizardSearch.trim()" class="w-3 h-3 shrink-0" />
                           <ChevronRight v-else class="w-3 h-3 shrink-0" />
@@ -2373,8 +2508,8 @@ onBeforeUnmount(() => {
                               class="flex-1 min-w-0 cursor-pointer"
                               :title="`点击将 ${buildFormulaForPoint(pt)} 插入 ${activeCoordLabel}`"
                             >
-                              <div class="font-medium text-slate-900 truncate">{{ pt.name }}</div>
-                              <div class="text-[10.5px] font-mono text-slate-500">
+                              <div class="font-medium text-black truncate">{{ pt.name }}</div>
+                              <div class="text-[10.5px] font-mono text-slate-900">
                                 {{ pt.category.toUpperCase() }}·{{ pt.id }}{{ pt.unit ? ' (' + pt.unit + ')' : '' }}
                               </div>
                             </div>
@@ -2404,8 +2539,8 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="p-2 bg-[#ebe4d4] border-t border-[#b8ad96] text-[11px] space-y-1 shrink-0">
-              <div class="font-bold text-slate-800 flex items-center justify-between">
-                <span>常用合法计算公式（点击插入）:</span>
+              <div class="font-bold text-black flex items-center justify-between">
+                <span>常用计算公式（点击插入）:</span>
               </div>
               <div class="flex flex-wrap gap-1 font-mono">
                 <button
@@ -2426,16 +2561,31 @@ onBeforeUnmount(() => {
         <!-- =================================================================== -->
         <div
           @mousemove="onGridMouseMove"
-          class="flex-1 overflow-auto relative print:bg-white print:p-0 print:overflow-visible"
-          :class="viewMode === 'design' ? 'p-3 bg-[#e6e0d2]' : 'p-2 bg-[#d4cdbe]'"
+          class="flex-1 overflow-auto min-w-0 min-h-0 relative report-scroll-viewport print:bg-white print:p-0 print:overflow-visible"
+          :class="!hasActiveReport ? 'p-4 bg-[#e6e0d2]' : (viewMode === 'design' ? 'p-3 bg-[#e6e0d2]' : 'p-2 bg-[#d4cdbe]')"
         >
           <div
-            class="w-fit min-w-full bg-white shadow-md border border-[#9a8f79] print:shadow-none print:border-none print:p-0"
+            v-if="!hasActiveReport"
+            class="w-full h-full bg-[#faf8f3] border border-[#b8ad96] flex flex-col items-center justify-center gap-3 text-black"
+          >
+            <FileSpreadsheet class="w-10 h-10 text-slate-900" />
+            <div class="text-[14px] font-bold">暂无报表文件</div>
+            <button
+              @click="openNewReportDialog"
+              class="h-8 px-4 bg-sky-700 hover:bg-sky-800 text-white text-[12.5px] font-bold cursor-pointer flex items-center gap-1.5"
+            >
+              <FilePlus2 class="w-4 h-4" />
+              <span>新建报表</span>
+            </button>
+          </div>
+
+          <div
+            v-else
+            class="w-fit min-w-full bg-white border border-[#8c826d] print:border-none print:p-0"
             :class="viewMode === 'design' ? 'p-3' : 'p-2.5'"
           >
-            <!-- 使用 border-separate + 显式单边边框消除 Chromium border-collapse 亚像素吞线/若隐若现问题；预览态自适应铺满画布并放大展示，设计态严格锁定像素宽 -->
             <table
-              class="border-separate table-fixed"
+              class="border-separate table-fixed report-grid-table"
               :style="
                 viewMode === 'preview'
                   ? { width: '100%', minWidth: `${totalTableWidth}px`, borderSpacing: 0 }
@@ -2458,12 +2608,12 @@ onBeforeUnmount(() => {
               <!-- 设计态列标头 A, B, C... -->
               <thead v-if="viewMode === 'design'" class="print:hidden">
                 <tr>
-                  <th class="h-6 bg-[#e5decb] border border-[#b8ad96] text-[11px] font-mono text-slate-600" style="width: 40px;"></th>
+                  <th class="h-6 bg-[#e5decb] border border-[#b8ad96] text-[11px] font-mono text-black" style="width: 40px;"></th>
                   <th
                     v-for="cIdx in doc.colCount"
                     :key="'hdr-' + (cIdx - 1)"
                     @click="selectionStart = { r: 0, c: cIdx - 1 }; selectionEnd = { r: doc.rowCount - 1, c: cIdx - 1 }"
-                    class="relative h-6 bg-[#e5decb] hover:bg-[#d8ceb8] border-t border-r border-b border-[#b8ad96] text-[11.5px] font-mono font-bold text-slate-800 cursor-pointer text-center"
+                    class="relative h-6 bg-[#e5decb] hover:bg-[#d8ceb8] border-t border-r border-b border-[#b8ad96] text-[11.5px] font-mono font-bold text-black cursor-pointer text-center"
                     :class="cIdx - 1 >= normalizedSel.c1 && cIdx - 1 <= normalizedSel.c2 ? 'bg-sky-200/80 text-sky-950' : ''"
                     :style="{ width: `${doc.colWidths[cIdx - 1] || 120}px` }"
                   >
@@ -2485,7 +2635,7 @@ onBeforeUnmount(() => {
                   <th
                     v-if="viewMode === 'design'"
                     @click="selectionStart = { r: rIdx - 1, c: 0 }; selectionEnd = { r: rIdx - 1, c: doc.colCount - 1 }"
-                    class="relative bg-[#e5decb] hover:bg-[#d8ceb8] border-l border-r border-b border-[#b8ad96] text-[11px] font-mono font-bold text-slate-700 text-center cursor-pointer print:hidden"
+                    class="relative bg-[#e5decb] hover:bg-[#d8ceb8] border-l border-r border-b border-[#b8ad96] text-[11px] font-mono font-bold text-black text-center cursor-pointer print:hidden"
                     :class="rIdx - 1 >= normalizedSel.r1 && rIdx - 1 <= normalizedSel.r2 ? 'bg-sky-200/80 text-sky-950' : ''"
                     :style="{ height: `${doc.rowHeights[rIdx - 1] || 26}px` }"
                   >
@@ -2498,103 +2648,95 @@ onBeforeUnmount(() => {
                   </th>
 
                   <template v-for="cIdx in doc.colCount" :key="'cell-' + (rIdx - 1) + '-' + (cIdx - 1)">
-                    <td
-                      v-if="!isCellHiddenByMerge(rIdx - 1, cIdx - 1)"
-                      :rowspan="getMergeSpan(rIdx - 1, cIdx - 1).rowspan"
-                      :colspan="getMergeSpan(rIdx - 1, cIdx - 1).colspan"
-                      @mousedown="onCellMouseDown(rIdx - 1, cIdx - 1, $event)"
-                      @mouseenter="onCellMouseEnter(rIdx - 1, cIdx - 1)"
-                      @dblclick="startInlineEdit(rIdx - 1, cIdx - 1)"
-                      @contextmenu="openContextMenu(rIdx - 1, cIdx - 1, $event)"
-                      class="relative overflow-hidden whitespace-nowrap text-ellipsis tabular-nums"
-                      :class="[
-                        viewMode === 'preview' ? 'px-2.5 py-1' : 'px-1.5 py-0.5',
-                        viewMode === 'design' && isCellActiveAnchor(rIdx - 1, cIdx - 1) ? 'outline-2 outline-sky-700 -outline-offset-2 z-10' : '',
-                        getCellDisplay(rIdx - 1, cIdx - 1).isError ? 'text-rose-600 font-bold bg-rose-50' : '',
-                        getCellDisplay(rIdx - 1, cIdx - 1).isFormula && viewMode === 'design' && showFormulasInDesign ? 'font-mono text-sky-800' : ''
-                      ]"
-                      :style="getCellTdStyle(rIdx - 1, cIdx - 1, getCellDisplay(rIdx - 1, cIdx - 1).style)"
-                      :title="getCellDisplay(rIdx - 1, cIdx - 1).title"
-                    >
-                      <!-- 选区/拖拽阴影覆盖层（穿透自定义背景色显示拖拽阴影） -->
-                      <div
-                        v-if="viewMode === 'design' && isCellSelected(rIdx - 1, cIdx - 1)"
-                        class="absolute inset-0 pointer-events-none transition-shadow"
-                        :class="isDraggingSelection || isDraggingMoveCells ? 'bg-sky-500/20 shadow-[inset_0_0_10px_rgba(2,132,199,0.35)] ring-1 ring-inset ring-sky-600' : 'bg-sky-500/12 ring-1 ring-inset ring-sky-500/70'"
-                      ></div>
-
-                      <!-- 填充柄拖拽目标阴影预览 -->
-                      <div
-                        v-if="viewMode === 'design' && isCellInFillPreview(rIdx - 1, cIdx - 1)"
-                        class="absolute inset-0 pointer-events-none bg-amber-400/20 border border-dashed border-amber-600 shadow-[inset_0_0_8px_rgba(217,119,6,0.3)]"
-                      ></div>
-
-                      <!-- 单元格拖拽移动目标落点阴影预览 -->
-                      <div
-                        v-if="viewMode === 'design' && isCellInMoveDropPreview(rIdx - 1, cIdx - 1)"
-                        class="absolute inset-0 pointer-events-none bg-emerald-500/22 border-2 border-dashed border-emerald-600 shadow-[0_6px_14px_rgba(5,150,105,0.28)]"
-                      ></div>
-
-                      <!-- 就地编辑输入框 -->
-                      <input
-                        v-if="editingCell && editingCell.r === rIdx - 1 && editingCell.c === cIdx - 1"
-                        ref="inlineInputRef"
-                        v-model="editingBuffer"
-                        @keydown.enter.prevent="commitInlineEdit(true)"
-                        @keydown.esc.prevent="cancelInlineEdit"
-                        @blur="commitInlineEdit(false)"
-                        @mousedown.stop
-                        class="relative z-30 w-full h-full bg-white text-slate-950 font-mono text-[12px] px-1 focus:outline-none border border-sky-700 text-center"
-                      />
-
-                      <!-- 文本或计算结果展示 -->
-                      <span v-else class="relative z-10 block w-full truncate">
-                        {{ getCellDisplay(rIdx - 1, cIdx - 1).text }}
-                      </span>
-
-                      <!-- 选中区域左上角移动抓取柄（带拖拽阴影移动） -->
-                      <div
-                        v-if="
-                          viewMode === 'design' &&
-                          !editingCell &&
-                          rIdx - 1 === normalizedSel.r1 &&
-                          cIdx - 1 === normalizedSel.c1
-                        "
-                        @mousedown="startMoveSelectedCells"
-                        class="absolute left-0 top-0 w-3.5 h-3.5 bg-sky-700/85 hover:bg-sky-800 text-white flex items-center justify-center cursor-move z-20 rounded-br-xs shadow-xs"
-                        title="按住拖动整个选区到目标单元格"
+                    <template v-for="cellVm in [cellRenderGrid[(rIdx - 1) * doc.colCount + (cIdx - 1)]]" :key="'vm-' + (rIdx - 1) + '-' + (cIdx - 1)">
+                      <td
+                        v-if="cellVm && !cellVm.hidden"
+                        :rowspan="cellVm.rowspan"
+                        :colspan="cellVm.colspan"
+                        @mousedown="onCellMouseDown(rIdx - 1, cIdx - 1, $event)"
+                        @mouseenter="onCellMouseEnter(rIdx - 1, cIdx - 1)"
+                        @dblclick="startInlineEdit(rIdx - 1, cIdx - 1)"
+                        @contextmenu="openContextMenu(rIdx - 1, cIdx - 1, $event)"
+                        class="overflow-hidden whitespace-nowrap text-ellipsis tabular-nums"
+                        :class="[
+                          viewMode === 'design' ? 'relative px-1.5 py-0.5' : 'px-2.5 py-1',
+                          viewMode === 'design' && isCellActiveAnchor(rIdx - 1, cIdx - 1) ? 'outline-2 outline-sky-700 -outline-offset-2 z-10' : '',
+                          viewMode === 'design' && activeResizingColIdx === cellVm.endCol ? 'shadow-[inset_-2px_0_0_#0284c7]' : '',
+                          cellVm.isError ? 'text-rose-700 font-bold bg-rose-50' : '',
+                          cellVm.isFormula && viewMode === 'design' && showFormulasInDesign ? 'font-mono text-sky-900' : ''
+                        ]"
+                        :style="cellVm.tdStyle"
+                        :title="cellVm.title"
                       >
-                        <Move class="w-2.5 h-2.5" />
-                      </div>
+                        <!-- 选区/拖拽阴影覆盖层（仅设计态） -->
+                        <div
+                          v-if="viewMode === 'design' && isCellSelected(rIdx - 1, cIdx - 1)"
+                          class="absolute inset-0 pointer-events-none"
+                          :class="isDraggingSelection || isDraggingMoveCells ? 'bg-sky-500/20 ring-1 ring-inset ring-sky-600' : 'bg-sky-500/12 ring-1 ring-inset ring-sky-500/70'"
+                        ></div>
 
-                      <!-- 选中区域右下角自动填充柄 (+) -->
-                      <div
-                        v-if="
-                          viewMode === 'design' &&
-                          !editingCell &&
-                          rIdx - 1 === normalizedSel.r2 &&
-                          cIdx - 1 === normalizedSel.c2
-                        "
-                        @mousedown="startFillHandleDrag"
-                        class="absolute right-0 bottom-0 w-2.5 h-2.5 bg-sky-700 border border-white cursor-crosshair z-20"
-                        title="按住向下或向右拖拽自动填充递推公式"
-                      ></div>
-                    </td>
+                        <!-- 填充柄拖拽目标阴影预览 -->
+                        <div
+                          v-if="viewMode === 'design' && isCellInFillPreview(rIdx - 1, cIdx - 1)"
+                          class="absolute inset-0 pointer-events-none bg-amber-400/20 border border-dashed border-amber-600"
+                        ></div>
+
+                        <!-- 单元格拖拽移动目标落点阴影预览 -->
+                        <div
+                          v-if="viewMode === 'design' && isCellInMoveDropPreview(rIdx - 1, cIdx - 1)"
+                          class="absolute inset-0 pointer-events-none bg-emerald-500/22 border-2 border-dashed border-emerald-600"
+                        ></div>
+
+                        <!-- 就地编辑输入框 -->
+                        <input
+                          v-if="editingCell && editingCell.r === rIdx - 1 && editingCell.c === cIdx - 1"
+                          ref="inlineInputRef"
+                          v-model="editingBuffer"
+                          @keydown.enter.prevent="commitInlineEdit(true)"
+                          @keydown.esc.prevent="cancelInlineEdit"
+                          @blur="commitInlineEdit(false)"
+                          @mousedown.stop
+                          class="relative z-30 w-full h-full bg-white text-black font-mono text-[12px] px-1 focus:outline-none border border-sky-700 text-center"
+                        />
+
+                        <!-- 文本或计算结果展示 -->
+                        <span v-else class="block w-full truncate" :class="viewMode === 'design' ? 'relative z-10' : ''">
+                          {{ cellVm.text }}
+                        </span>
+
+                        <!-- 选中区域左上角移动抓取柄 -->
+                        <div
+                          v-if="
+                            viewMode === 'design' &&
+                            !editingCell &&
+                            rIdx - 1 === normalizedSel.r1 &&
+                            cIdx - 1 === normalizedSel.c1
+                          "
+                          @mousedown="startMoveSelectedCells"
+                          class="absolute left-0 top-0 w-3.5 h-3.5 bg-sky-700/90 hover:bg-sky-800 text-white flex items-center justify-center cursor-move z-20 rounded-br-xs"
+                          title="拖动选区"
+                        >
+                          <Move class="w-2.5 h-2.5" />
+                        </div>
+
+                        <!-- 选中区域右下角自动填充柄 (+) -->
+                        <div
+                          v-if="
+                            viewMode === 'design' &&
+                            !editingCell &&
+                            rIdx - 1 === normalizedSel.r2 &&
+                            cIdx - 1 === normalizedSel.c2
+                          "
+                          @mousedown="startFillHandleDrag"
+                          class="absolute right-0 bottom-0 w-2.5 h-2.5 bg-sky-700 border border-white cursor-crosshair z-20"
+                          title="向下或向右拖拽自动填充"
+                        ></div>
+                      </td>
+                    </template>
                   </template>
                 </tr>
               </tbody>
             </table>
-
-            <!-- 异常测点配置诊断附注 -->
-            <div
-              v-if="evalResult && evalResult.diagnostics.length > 0"
-              class="mt-3 p-2 bg-amber-50 border border-amber-300 text-[11.5px] text-amber-900"
-            >
-              <div class="font-bold mb-0.5">历史库采样提示（未配置历史采样的测点已显示为 --）：</div>
-              <div class="flex flex-wrap gap-x-4 gap-y-0.5 font-mono">
-                <span v-for="d in evalResult.diagnostics" :key="d.pointId">• 测点 {{ d.pointId }}: {{ d.message }}</span>
-              </div>
-            </div>
           </div>
         </div>
       </div>
@@ -2602,19 +2744,18 @@ onBeforeUnmount(() => {
       <!-- ===================================================================== -->
       <!-- 3. 底部状态栏                                                          -->
       <!-- ===================================================================== -->
-      <div class="h-8 bg-[#ebe4d4] border-t border-[#b8ad96] px-3 flex items-center justify-between shrink-0 text-[12px] text-slate-800 print:hidden">
-        <div class="flex items-center gap-4 truncate">
-          <span>当前报表: <strong>{{ doc.name }}</strong></span>
+      <div class="h-7 bg-[#ebe4d4] border-t border-[#b8ad96] px-3 flex items-center justify-between shrink-0 text-[12px] text-black print:hidden">
+        <div v-if="hasActiveReport" class="flex items-center gap-4 truncate">
+          <strong>{{ doc.name }}</strong>
           <span v-if="viewMode === 'design'">活动格: <strong class="font-mono text-sky-900">{{ activeCoordLabel }}</strong></span>
-          <span v-if="viewMode === 'design'" class="truncate max-w-[380px] font-mono text-slate-600">
-            {{ activeCell.raw ? `表达式: ${activeCell.raw}` : '空白单元格' }}
+          <span v-if="viewMode === 'design' && activeCell.raw" class="truncate max-w-[420px] font-mono text-slate-950">
+            {{ activeCell.raw }}
           </span>
         </div>
-        <div class="flex items-center gap-4 font-mono shrink-0">
-          <span v-if="evalResult">测点数: <strong>{{ evalResult.totalPointsQueried }}</strong></span>
-          <span v-if="evalResult">批量请求: <strong>{{ evalResult.totalRequests }}次</strong></span>
-          <span v-if="evalResult">耗时: <strong class="text-emerald-700">{{ evalResult.costMs }}ms</strong></span>
-          <span v-else class="text-slate-500">待召唤数据</span>
+        <div v-else></div>
+        <div v-if="hasActiveReport && evalResult" class="flex items-center gap-4 font-mono shrink-0">
+          <span>测点数: <strong>{{ evalResult.totalPointsQueried }}</strong></span>
+          <span>耗时: <strong class="text-emerald-800">{{ evalResult.costMs }}ms</strong></span>
         </div>
       </div>
 
@@ -2634,86 +2775,107 @@ onBeforeUnmount(() => {
       <!-- =================================================================== -->
       <div
         v-if="showNewReportModal"
-        class="fixed inset-0 z-[75] bg-slate-950/50 flex items-center justify-center p-4 print:hidden"
+        class="fixed inset-0 z-[75] bg-slate-950/50 flex items-start justify-center pt-14 px-4 pb-4 print:hidden"
         @click.self="showNewReportModal = false"
       >
-        <div class="w-full max-w-xl bg-[#f7f4eb] border-2 border-[#8c826d] shadow-2xl p-4 space-y-3 text-[13px] max-h-[88vh] flex flex-col">
+        <div class="w-full max-w-xl bg-[#f7f4eb] border-2 border-[#8c826d] shadow-lg p-4 space-y-3 text-[13px] font-normal max-h-[84vh] flex flex-col text-black">
           <div class="flex items-center justify-between pb-2 border-b border-[#cfc5b0] shrink-0">
-            <span class="font-bold text-slate-900 text-[15px]">新建自由报表</span>
-            <button @click="showNewReportModal = false" class="text-slate-500 hover:text-slate-900 cursor-pointer"><X class="w-4 h-4" /></button>
+            <div class="flex items-center gap-2">
+              <span class="font-medium text-black text-[15px]">新建报表</span>
+              <span class="text-[12px] text-sky-900 bg-[#e8e1d1] px-2 py-0.5 border border-[#cfc5b0]">
+                {{ newReportStep === 1 ? '步骤 1/2：选择模板' : '步骤 2/2：命名报表' }}
+              </span>
+            </div>
+            <button @click="showNewReportModal = false" class="text-black cursor-pointer"><X class="w-4 h-4" /></button>
           </div>
 
-          <div class="space-y-1 shrink-0">
-            <label class="font-bold text-slate-800 block">报表名称</label>
-            <input
-              v-model="newReportName"
-              @keyup.enter="confirmCreateNewReport"
-              placeholder="例如：110kV母线运行月报"
-              class="w-full h-8 px-2.5 bg-white border border-[#b8ad96] focus:outline-none focus:border-sky-700"
-            />
-          </div>
+          <template v-if="newReportStep === 1">
+            <div class="space-y-2 overflow-y-auto pr-1 flex-1">
+              <div class="text-[12px] font-medium text-sky-950 bg-[#e8e1d1] px-2.5 py-1">日报与极值模板</div>
+              <div class="grid grid-cols-1 gap-1.5">
+                <label
+                  v-for="opt in newReportStarterMeta.slice(0, 3)"
+                  :key="opt.id"
+                  @dblclick="goToNewReportNameStep"
+                  class="flex items-start gap-2.5 px-2.5 py-2 border cursor-pointer"
+                  :class="newReportStarter === opt.id ? 'border-sky-700 bg-sky-50' : 'border-[#cfc5b0] bg-white'"
+                >
+                  <input type="radio" :value="opt.id" v-model="newReportStarter" class="mt-1 accent-sky-700" />
+                  <div>
+                    <div class="text-[13.5px] font-normal text-black leading-snug">{{ opt.title }}</div>
+                    <div class="text-[12px] font-normal text-slate-800 leading-snug mt-0.5">{{ opt.desc }}</div>
+                  </div>
+                </label>
+              </div>
 
-          <div class="space-y-2 overflow-y-auto pr-1 flex-1">
-            <label class="font-bold text-slate-800 block">起步结构模板（新建后仍可自由增删行列与公式）</label>
+              <div class="text-[12px] font-medium text-emerald-950 bg-[#dfeee4] px-2.5 py-1 mt-1">月报模板</div>
+              <div class="grid grid-cols-1 gap-1.5">
+                <label
+                  v-for="opt in newReportStarterMeta.slice(3, 6)"
+                  :key="opt.id"
+                  @dblclick="goToNewReportNameStep"
+                  class="flex items-start gap-2.5 px-2.5 py-2 border cursor-pointer"
+                  :class="newReportStarter === opt.id ? 'border-emerald-700 bg-emerald-50' : 'border-[#cfc5b0] bg-white'"
+                >
+                  <input type="radio" :value="opt.id" v-model="newReportStarter" class="mt-1 accent-emerald-700" />
+                  <div>
+                    <div class="text-[13.5px] font-normal text-black leading-snug">{{ opt.title }}</div>
+                    <div class="text-[12px] font-normal text-slate-800 leading-snug mt-0.5">{{ opt.desc }}</div>
+                  </div>
+                </label>
+              </div>
 
-            <div class="text-[11.5px] font-bold text-sky-900 bg-[#e8e1d1] px-2 py-0.5">日报与综合极值模板</div>
-            <div class="grid grid-cols-1 gap-1.5">
-              <label
-                v-for="opt in [
-                  { id: 'yc-hourly', title: '遥测整点运行日报', desc: '预置 00:00~23:00 遥测 =YC 与日极值均值行' },
-                  { id: 'dd-hourly', title: '电度分时电量核算表', desc: '预置 =DD 表底码与相邻时段净电量公式' },
-                  { id: 'extreme-summary', title: '设备运行极值综合表', desc: '多设备 =MAX_PT / =MIN_PT / =AVG_PT 汇总（日报/月报通用）' }
-                ]"
-                :key="opt.id"
-                class="flex items-start gap-2 p-2 bg-white border cursor-pointer"
-                :class="newReportStarter === opt.id ? 'border-sky-700 bg-sky-50/40' : 'border-[#cfc5b0]'"
-              >
-                <input type="radio" :value="opt.id" v-model="newReportStarter" class="mt-1 accent-sky-700" />
-                <div>
-                  <div class="font-bold text-slate-900">{{ opt.title }}</div>
-                  <div class="text-[11px] text-slate-500">{{ opt.desc }}</div>
-                </div>
-              </label>
+              <div class="grid grid-cols-1 gap-1.5 pt-1">
+                <label
+                  @dblclick="goToNewReportNameStep"
+                  class="flex items-start gap-2.5 px-2.5 py-2 border cursor-pointer"
+                  :class="newReportStarter === 'blank' ? 'border-sky-700 bg-sky-50' : 'border-[#cfc5b0] bg-white'"
+                >
+                  <input type="radio" value="blank" v-model="newReportStarter" class="mt-1 accent-sky-700" />
+                  <div>
+                    <div class="text-[13.5px] font-normal text-black leading-snug">空白自由表格</div>
+                    <div class="text-[12px] font-normal text-slate-800 leading-snug mt-0.5">自定义单元格样式与公式</div>
+                  </div>
+                </label>
+              </div>
             </div>
 
-            <div class="text-[11.5px] font-bold text-emerald-900 bg-[#dfeee4] px-2 py-0.5 mt-1">月报模板（创建后自动切至“月报”周期）</div>
-            <div class="grid grid-cols-1 gap-1.5">
-              <label
-                v-for="opt in [
-                  { id: 'yc-monthly', title: '遥测月度运行统计报（01日~31日）', desc: '按日展示日最大/日最小/日均/日峰谷差，底部自动汇出全月极值及发生日期' },
-                  { id: 'dd-monthly', title: '电度月度电量汇总表（01日~31日）', desc: '每日 =DD 起码/止码、日电量，底部自动汇总月累计电量、日均电量与单日最高' },
-                  { id: 'voltage-monthly', title: '月度运行考核与合格率统计表', desc: '按设备汇总全月极值、发生时刻、=OVER_LIMIT_CNT 越限点次与 =PASS_RATE 月合格率' }
-                ]"
-                :key="opt.id"
-                class="flex items-start gap-2 p-2 bg-white border cursor-pointer"
-                :class="newReportStarter === opt.id ? 'border-emerald-700 bg-emerald-50/40' : 'border-[#cfc5b0]'"
-              >
-                <input type="radio" :value="opt.id" v-model="newReportStarter" class="mt-1 accent-emerald-700" />
-                <div>
-                  <div class="font-bold text-slate-900">{{ opt.title }}</div>
-                  <div class="text-[11px] text-slate-500">{{ opt.desc }}</div>
+            <div class="flex justify-end gap-2 pt-2 border-t border-[#cfc5b0] shrink-0">
+              <button @click="showNewReportModal = false" class="h-8 px-3.5 bg-white border border-[#b8ad96] text-[13px] font-normal text-black cursor-pointer">取消</button>
+              <button @click="goToNewReportNameStep" class="h-8 px-4 bg-sky-700 hover:bg-sky-800 text-[13px] text-white font-medium cursor-pointer">下一步</button>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="space-y-3 py-1">
+              <div class="px-3 py-2 bg-white border border-[#cfc5b0] text-[12.5px] text-black">
+                已选模板：<span class="font-medium text-sky-900">{{ selectedStarterTitle }}</span>
+              </div>
+
+              <div class="space-y-1.5">
+                <label class="font-medium text-[13px] text-black block">请输入报表名称</label>
+                <input
+                  ref="newReportNameInputRef"
+                  v-model="newReportName"
+                  @input="newReportNameError = ''"
+                  @keyup.enter="confirmCreateNewReport"
+                  placeholder="例如：110kV母线运行月报"
+                  class="w-full h-9 px-3 bg-white border border-[#b8ad96] text-[13.5px] font-normal text-black placeholder:text-slate-600 focus:outline-none focus:border-sky-700"
+                />
+                <div v-if="newReportNameError" class="text-[12px] text-rose-700 font-medium">
+                  {{ newReportNameError }}
                 </div>
-              </label>
+              </div>
             </div>
 
-            <div class="grid grid-cols-1 gap-1.5 pt-1">
-              <label
-                class="flex items-start gap-2 p-2 bg-white border cursor-pointer"
-                :class="newReportStarter === 'blank' ? 'border-sky-700 bg-sky-50/40' : 'border-[#cfc5b0]'"
-              >
-                <input type="radio" value="blank" v-model="newReportStarter" class="mt-1 accent-sky-700" />
-                <div>
-                  <div class="font-bold text-slate-900">空白自由表格</div>
-                  <div class="text-[11px] text-slate-500">从零自由合并单元格、设置样式并编写公式</div>
-                </div>
-              </label>
+            <div class="flex justify-between items-center gap-2 pt-2 border-t border-[#cfc5b0] shrink-0">
+              <button @click="newReportStep = 1; newReportNameError = ''" class="h-8 px-3.5 bg-white border border-[#b8ad96] text-[13px] font-normal text-black cursor-pointer">上一步</button>
+              <div class="flex gap-2">
+                <button @click="showNewReportModal = false" class="h-8 px-3.5 bg-white border border-[#b8ad96] text-[13px] font-normal text-black cursor-pointer">取消</button>
+                <button @click="confirmCreateNewReport" class="h-8 px-4 bg-emerald-700 hover:bg-emerald-800 text-[13px] text-white font-medium cursor-pointer">确定创建</button>
+              </div>
             </div>
-          </div>
-
-          <div class="flex justify-end gap-2 pt-2 border-t border-[#cfc5b0] shrink-0">
-            <button @click="showNewReportModal = false" class="h-8 px-3 bg-white border border-[#b8ad96] cursor-pointer">取消</button>
-            <button @click="confirmCreateNewReport" class="h-8 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold cursor-pointer">创建草稿</button>
-          </div>
+          </template>
         </div>
       </div>
 
@@ -2724,7 +2886,7 @@ onBeforeUnmount(() => {
         v-if="ctxMenu.visible"
         :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
         @click.stop
-        class="fixed z-[70] w-44 bg-white border-2 border-slate-600 shadow-2xl py-1 text-[12.5px] text-slate-900"
+        class="fixed z-[70] w-44 bg-white border-2 border-slate-800 shadow-2xl py-1 text-[12.5px] text-black"
       >
         <button @click="copySelection(); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-sky-50 flex items-center gap-2 cursor-pointer">
           <Copy class="w-3.5 h-3.5" /><span>复制选区</span>
@@ -2735,14 +2897,14 @@ onBeforeUnmount(() => {
         <button @click="fillDownOneOrTable(); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-sky-50 flex items-center gap-2 cursor-pointer">
           <ArrowDownToLine class="w-3.5 h-3.5 text-sky-700" /><span>向下填充公式</span>
         </button>
-        <div class="my-1 border-t border-slate-200"></div>
+        <div class="my-1 border-t border-[#cfc5b0]"></div>
         <button @click="mergeSelection(); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-sky-50 flex items-center gap-2 cursor-pointer">
           <Merge class="w-3.5 h-3.5" /><span>合并单元格</span>
         </button>
         <button @click="unmergeSelection(); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-sky-50 flex items-center gap-2 cursor-pointer">
           <Split class="w-3.5 h-3.5" /><span>取消合并</span>
         </button>
-        <div class="my-1 border-t border-slate-200"></div>
+        <div class="my-1 border-t border-[#cfc5b0]"></div>
         <button @click="insertRowAt(normalizedSel.r1); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-sky-50 flex items-center gap-2 cursor-pointer">
           <Plus class="w-3.5 h-3.5" /><span>上方插入行</span>
         </button>
@@ -2761,48 +2923,34 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- ===================================================================== -->
-      <!-- 7. 可拖拽函数说明提示弹框（不含任何网络/后端接口描述）                  -->
+      <!-- 7. 可拖拽函数说明弹框（高对比黑字，适配凝思清晰显示）                   -->
       <!-- ===================================================================== -->
       <div
         v-if="showDocsModal"
         :style="{ left: `${docsModalPos.x}px`, top: `${docsModalPos.y}px` }"
-        class="fixed z-[85] w-[min(840px,calc(100vw-32px))] h-[min(76vh,660px)] bg-[#faf8f3] border-2 border-[#7b705b] shadow-2xl flex flex-col overflow-hidden print:hidden"
+        class="fixed z-[85] w-[min(840px,calc(100vw-32px))] h-[min(76vh,660px)] bg-[#faf8f3] border-2 border-[#7b705b] shadow-2xl flex flex-col overflow-hidden text-black print:hidden"
       >
         <!-- 可拖拽标题栏 -->
         <div
           @mousedown="startDragDocsModal"
           class="h-10 bg-[#e5decb] border-b border-[#b8ad96] px-3 flex items-center justify-between shrink-0 cursor-move select-none"
         >
-          <div class="flex items-center gap-2 font-bold text-slate-900 text-[13.5px]">
-            <Move class="w-3.5 h-3.5 text-slate-600" />
+          <div class="flex items-center gap-2 font-bold text-black text-[13.5px]">
+            <Move class="w-3.5 h-3.5 text-black" />
             <BookOpen class="w-4 h-4 text-emerald-700" />
-            <span>PRS-7000 报表函数与公式说明提示（按住标题栏可拖拽）</span>
+            <span>报表函数说明</span>
           </div>
           <button
             @click="showDocsModal = false"
-            class="p-1 hover:bg-[#d5ccb6] text-slate-700 cursor-pointer"
-            title="关闭函数说明"
+            class="p-1 hover:bg-[#d5ccb6] text-black cursor-pointer"
+            title="关闭"
           >
             <X class="w-4 h-4" />
           </button>
         </div>
 
         <!-- 筛选与搜索栏 -->
-        <div class="bg-white border-b border-[#cfc5b0] px-4 py-2.5 space-y-2 shrink-0">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <p class="text-[12px] text-slate-600">
-              以下所列函数均由报表公式引擎原生支持，保存及计算前会自动校验公式规范性，禁止使用未定义函数。
-            </p>
-            <div class="relative w-56">
-              <input
-                v-model="docSearchQuery"
-                placeholder="搜索函数名、参数或用途..."
-                class="w-full h-7 pl-7 pr-2 bg-white border border-[#b8ad96] text-[12px] focus:outline-none focus:border-sky-700"
-              />
-              <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1.5" />
-            </div>
-          </div>
-
+        <div class="bg-white border-b border-[#cfc5b0] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div class="flex flex-wrap gap-1.5 text-[11.5px]">
             <button
               v-for="cat in [
@@ -2813,48 +2961,56 @@ onBeforeUnmount(() => {
               ]"
               :key="cat.id"
               @click="docCatFilter = cat.id as any"
-              class="px-2.5 py-1 border cursor-pointer font-medium"
-              :class="docCatFilter === cat.id ? 'bg-sky-700 border-sky-800 text-white' : 'bg-[#f4efe4] border-[#b8ad96] text-slate-800 hover:bg-[#e8e0cf]'"
+              class="px-2.5 py-1 border cursor-pointer font-bold"
+              :class="docCatFilter === cat.id ? 'bg-sky-700 border-sky-800 text-white' : 'bg-[#f4efe4] border-[#b8ad96] text-black hover:bg-[#e8e0cf]'"
             >
               {{ cat.label }}
             </button>
           </div>
+          <div class="relative w-56">
+            <input
+              v-model="docSearchQuery"
+              placeholder="搜索函数名、参数或用途..."
+              class="w-full h-7 pl-7 pr-2 bg-white border border-[#b8ad96] text-[12px] text-black placeholder:text-slate-600 focus:outline-none focus:border-sky-700"
+            />
+            <Search class="w-3.5 h-3.5 text-black absolute left-2 top-1.5" />
+          </div>
         </div>
 
         <!-- 弹框滚动正文 -->
-        <div class="flex-1 overflow-y-auto p-4 space-y-4">
+        <div class="flex-1 overflow-y-auto p-4 space-y-4 text-black">
           <!-- 语法与引用基础规范 -->
           <div class="bg-white border border-[#b8ad96] p-3.5">
-            <h3 class="text-[13px] font-bold text-slate-900 mb-2">一、公式编写与坐标引用通用规范</h3>
+            <h3 class="text-[13px] font-bold text-black mb-2">一、公式编写与坐标引用通用规范</h3>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               <div v-for="rule in REPORT_SYNTAX_RULES" :key="rule.title" class="p-2.5 bg-[#f9f6ef] border border-[#dcd3bf]">
-                <div class="font-bold text-slate-900 text-[12.5px]">{{ rule.title }}</div>
-                <div class="font-mono text-[11.5px] text-sky-800 bg-white border border-slate-200 px-2 py-0.5 my-1">{{ rule.syntax }}</div>
-                <div class="text-[11.5px] text-slate-700 leading-relaxed">{{ rule.desc }}</div>
+                <div class="font-bold text-black text-[12.5px]">{{ rule.title }}</div>
+                <div class="font-mono text-[11.5px] font-bold text-sky-900 bg-white border border-[#b8ad96] px-2 py-0.5 my-1">{{ rule.syntax }}</div>
+                <div class="text-[11.5px] text-black leading-relaxed">{{ rule.desc }}</div>
               </div>
             </div>
           </div>
 
           <!-- 逐函数详表 -->
           <div class="space-y-2.5">
-            <h3 class="text-[13px] font-bold text-slate-900">二、支持函数逐项参数说明书（共 {{ filteredFunctionDocs.length }} 项）</h3>
+            <h3 class="text-[13px] font-bold text-black">二、支持函数逐项参数说明书（共 {{ filteredFunctionDocs.length }} 项）</h3>
             <div
               v-for="fn in filteredFunctionDocs"
               :key="fn.name"
               class="bg-white border border-[#b8ad96] p-3.5"
             >
-              <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-200">
+              <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[#cfc5b0]">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="font-mono text-[14px] font-bold text-sky-900">{{ fn.name }}</span>
-                  <span v-if="fn.aliases && fn.aliases.length" class="text-[10.5px] font-mono bg-slate-100 border border-slate-300 px-1.5 py-0.5 text-slate-600">
+                  <span v-if="fn.aliases && fn.aliases.length" class="text-[10.5px] font-mono font-bold bg-[#f4efe4] border border-[#b8ad96] px-1.5 py-0.5 text-black">
                     别名: {{ fn.aliases.join(', ') }}
                   </span>
                   <span
-                    class="text-[10.5px] px-2 py-0.5 font-medium border"
+                    class="text-[10.5px] px-2 py-0.5 font-bold border"
                     :class="{
-                      'bg-sky-50 border-sky-300 text-sky-800': fn.category === 'scada',
-                      'bg-indigo-50 border-indigo-300 text-indigo-800': fn.category === 'aggregate',
-                      'bg-amber-50 border-amber-300 text-amber-800': fn.category === 'math_logic'
+                      'bg-sky-50 border-sky-400 text-sky-950': fn.category === 'scada',
+                      'bg-indigo-50 border-indigo-400 text-indigo-950': fn.category === 'aggregate',
+                      'bg-amber-50 border-amber-400 text-amber-950': fn.category === 'math_logic'
                     }"
                   >
                     {{
@@ -2864,54 +3020,55 @@ onBeforeUnmount(() => {
                     }}
                   </span>
                 </div>
-                <code class="font-mono text-[12px] font-bold bg-[#f4efe4] border border-[#cfc5b0] px-2 py-0.5 text-slate-900">
+                <code class="font-mono text-[12px] font-bold bg-[#f4efe4] border border-[#b8ad96] px-2 py-0.5 text-black">
                   {{ fn.signature }}
                 </code>
               </div>
 
-              <p class="text-[12.5px] text-slate-800 mt-1.5">{{ fn.summary }}</p>
+              <p class="text-[12.5px] text-black font-medium mt-1.5">{{ fn.summary }}</p>
 
               <div class="mt-2 overflow-x-auto">
-                <table class="w-full border-collapse text-[11.5px]">
+                <table class="w-full border-collapse text-[11.5px] text-black">
                   <thead>
-                    <tr class="bg-[#efe9da] text-slate-800">
-                      <th class="border border-[#cfc5b0] px-2 py-1 text-left w-24">参数名</th>
-                      <th class="border border-[#cfc5b0] px-2 py-1 text-center w-24">类型</th>
-                      <th class="border border-[#cfc5b0] px-2 py-1 text-center w-14">必填</th>
-                      <th class="border border-[#cfc5b0] px-2 py-1 text-center w-24">默认值</th>
-                      <th class="border border-[#cfc5b0] px-2 py-1 text-left">参数含义与用法</th>
+                    <tr class="bg-[#efe9da] text-black">
+                      <th class="border border-[#b8ad96] px-2 py-1 text-left w-24">参数名</th>
+                      <th class="border border-[#b8ad96] px-2 py-1 text-center w-24">类型</th>
+                      <th class="border border-[#b8ad96] px-2 py-1 text-center w-14">必填</th>
+                      <th class="border border-[#b8ad96] px-2 py-1 text-center w-24">默认值</th>
+                      <th class="border border-[#b8ad96] px-2 py-1 text-left">参数含义与用法</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr v-for="p in fn.params" :key="p.name">
-                      <td class="border border-[#dcd3bf] px-2 py-1 font-mono font-bold text-sky-900">{{ p.name }}</td>
-                      <td class="border border-[#dcd3bf] px-2 py-1 text-center text-slate-600">{{ p.type }}</td>
-                      <td class="border border-[#dcd3bf] px-2 py-1 text-center">
-                        <span :class="p.required ? 'text-rose-700 font-bold' : 'text-slate-500'">{{ p.required ? '必填' : '可选' }}</span>
+                      <td class="border border-[#cfc5b0] px-2 py-1 font-mono font-bold text-sky-950">{{ p.name }}</td>
+                      <td class="border border-[#cfc5b0] px-2 py-1 text-center text-black font-medium">{{ p.type }}</td>
+                      <td class="border border-[#cfc5b0] px-2 py-1 text-center">
+                        <span :class="p.required ? 'text-rose-700 font-bold' : 'text-black font-medium'">{{ p.required ? '必填' : '可选' }}</span>
                       </td>
-                      <td class="border border-[#dcd3bf] px-2 py-1 text-center font-mono text-slate-600">{{ p.defaultVal }}</td>
-                      <td class="border border-[#dcd3bf] px-2 py-1 text-slate-800">{{ p.meaning }}</td>
+                      <td class="border border-[#cfc5b0] px-2 py-1 text-center font-mono text-black">{{ p.defaultVal }}</td>
+                      <td class="border border-[#cfc5b0] px-2 py-1 text-black">{{ p.meaning }}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
 
-              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] bg-[#f8f5ee] border border-[#e0d8c5] px-2.5 py-1.5">
-                <div class="space-y-0.5">
-                  <div><strong class="text-slate-700">返回值：</strong><span class="text-slate-800">{{ fn.returns }}</span></div>
-                  <div v-if="fn.notes"><strong class="text-slate-700">注意事项：</strong><span class="text-slate-600">{{ fn.notes }}</span></div>
+              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] bg-[#f8f5ee] border border-[#cfc5b0] px-2.5 py-1.5">
+                <div class="space-y-0.5 text-black">
+                  <div><strong class="text-black">返回值：</strong><span class="text-black">{{ fn.returns }}</span></div>
+                  <div v-if="fn.notes"><strong class="text-black">注意事项：</strong><span class="text-black">{{ fn.notes }}</span></div>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
-                  <code class="font-mono bg-white border border-[#b8ad96] px-2 py-0.5 text-sky-900">{{ fn.example }}</code>
+                  <code class="font-mono font-bold bg-white border border-[#b8ad96] px-2 py-0.5 text-sky-950">{{ fn.example }}</code>
                   <button
                     @click="copyFuncExample(fn.example)"
-                    class="px-2 py-0.5 bg-white hover:bg-[#ebe4d4] border border-[#b8ad96] text-slate-800 cursor-pointer"
+                    class="px-2 py-0.5 bg-white hover:bg-[#ebe4d4] border border-[#b8ad96] text-black font-medium cursor-pointer"
                   >
                     {{ copiedFuncExample === fn.example ? '已复制' : '复制' }}
                   </button>
                   <button
+                    v-if="hasActiveReport"
                     @click="insertQuickFormulaSnippet(fn.example)"
-                    class="px-2 py-0.5 bg-sky-700 hover:bg-sky-800 text-white cursor-pointer"
+                    class="px-2 py-0.5 bg-sky-700 hover:bg-sky-800 text-white font-medium cursor-pointer"
                   >
                     插入当前格({{ activeCoordLabel }})
                   </button>
@@ -2926,6 +3083,24 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+@media screen {
+  .report-scroll-viewport {
+    contain: layout paint;
+    will-change: scroll-position;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+  }
+  .report-grid-table {
+    transform: translateZ(0);
+    backface-visibility: hidden;
+  }
+}
+
+.report-grid-table th,
+.report-grid-table td {
+  box-sizing: border-box;
+}
+
 @media print {
   * {
     -webkit-print-color-adjust: exact !important;

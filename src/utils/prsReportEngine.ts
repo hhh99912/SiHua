@@ -1240,39 +1240,76 @@ export async function evaluateReportDocument(
     );
   }
 
-  // 查找时刻匹配点（支持精确字符串匹配或邻近 2 分钟容差匹配）
-  const pickPointValueAtTime = (points: ScadaHistorySamplePoint[], target?: string): number | null => {
-    const valid = points.filter(p => !p.is_null && p.value !== null && p.value !== undefined && !isNaN(Number(p.value)));
+  interface PreparedSeries {
+    ok: boolean;
+    valid: Array<{ pt: ScadaHistorySamplePoint; num: number; ms: number }>;
+    prefix16Map: Map<string, number | null>;
+  }
+  const preparedSeriesCache = new Map<string, PreparedSeries>();
+
+  const getPreparedSeries = (gKey: string): PreparedSeries | null => {
+    const cached = preparedSeriesCache.get(gKey);
+    if (cached) return cached;
+    const entry = seriesCache.get(gKey);
+    if (!entry) return null;
+    if (!entry.ok) {
+      const fail: PreparedSeries = { ok: false, valid: [], prefix16Map: new Map() };
+      preparedSeriesCache.set(gKey, fail);
+      return fail;
+    }
+    const valid: Array<{ pt: ScadaHistorySamplePoint; num: number; ms: number }> = [];
+    const prefix16Map = new Map<string, number | null>();
+    for (const p of entry.points) {
+      if (p.time) {
+        const key16 = p.time.slice(0, 16);
+        if (!prefix16Map.has(key16)) {
+          prefix16Map.set(key16, p.is_null || p.value === null || p.value === undefined ? null : Number(p.value));
+        }
+      }
+      if (!p.is_null && p.value !== null && p.value !== undefined) {
+        const num = Number(p.value);
+        if (!isNaN(num)) {
+          const ms = p.time ? parseLocalMs(p.time) : (p.timestamp || 0) * 1000;
+          valid.push({ pt: p, num, ms });
+        }
+      }
+    }
+    const prepared: PreparedSeries = { ok: true, valid, prefix16Map };
+    preparedSeriesCache.set(gKey, prepared);
+    return prepared;
+  };
+
+  // 查找时刻匹配点（O(1) 精确匹配或邻近 2 分钟容差匹配）
+  const pickPointValueAtTime = (prep: PreparedSeries, target?: string): number | null => {
+    const valid = prep.valid;
     if (valid.length === 0) return null;
 
     if (!target || target === 'END') {
-      return Number(valid[valid.length - 1].value);
+      return valid[valid.length - 1].num;
     }
     if (target === 'START') {
-      return Number(valid[0].value);
+      return valid[0].num;
     }
 
     // 精确时间字符串前 16 位匹配 ("YYYY-MM-DD HH:MM")
     const prefix16 = target.slice(0, 16);
-    const exactPt = points.find(p => p.time && p.time.slice(0, 16) === prefix16);
-    if (exactPt) {
-      return exactPt.is_null || exactPt.value === null ? null : Number(exactPt.value);
+    if (prep.prefix16Map.has(prefix16)) {
+      return prep.prefix16Map.get(prefix16) ?? null;
     }
 
     // 若未精确对齐，在 120s 容差内取最近有效采样点
     const targetMs = parseLocalMs(target);
     if (targetMs > 0) {
-      let best: ScadaHistorySamplePoint | null = null;
+      let bestNum: number | null = null;
       let bestDiff = Infinity;
-      for (const p of valid) {
-        const pMs = p.time ? parseLocalMs(p.time) : (p.timestamp || 0) * 1000;
-        const diff = Math.abs(pMs - targetMs);
+      for (const item of valid) {
+        const diff = Math.abs(item.ms - targetMs);
         if (diff <= 120_000 && diff < bestDiff) {
           bestDiff = diff;
-          best = p;
+          bestNum = item.num;
         }
       }
-      if (best) return Number(best.value);
+      return bestNum;
     }
     return null;
   };
@@ -1300,36 +1337,31 @@ export async function evaluateReportDocument(
   const evaluateScadaCall = (desc: ScadaCallDescriptor): { val: number | string | null; err?: string } => {
     if (desc.invalidDay) return { val: null };
     const gKey = `${desc.mode}|${desc.mode === 'curve' ? desc.timePace : 0}|${desc.startStr}|${desc.endStr}|${desc.pointId}`;
-    const entry = seriesCache.get(gKey);
-    if (!entry) return { val: null };
-    if (!entry.ok) return { val: null };
+    const prep = getPreparedSeries(gKey);
+    if (!prep || !prep.ok) return { val: null };
 
-    const pts = entry.points;
-    const valid = pts.filter(p => !p.is_null && p.value !== null && p.value !== undefined && !isNaN(Number(p.value)));
+    const valid = prep.valid;
     const isMultiDaySpan = desc.startStr.slice(0, 10) !== desc.endStr.slice(0, 10);
 
     switch (desc.funcName) {
       case 'YC':
       case 'HIST':
       case 'DD':
-        return { val: pickPointValueAtTime(pts, desc.targetTimestampStr) };
+        return { val: pickPointValueAtTime(prep, desc.targetTimestampStr) };
 
       case 'DD_INC': {
         if (valid.length < 2) {
-          // 若指定时段只有1个有效点无法算增量，返回 null
           return { val: null };
         }
-        const first = Number(valid[0].value);
-        const last = Number(valid[valid.length - 1].value);
-        const diff = last - first;
+        const diff = valid[valid.length - 1].num - valid[0].num;
         return { val: diff >= 0 ? diff : null };
       }
 
       case 'MAX_PT': {
         if (valid.length === 0) return { val: null };
-        let maxVal = Number(valid[0].value);
-        for (const p of valid) {
-          if (Number(p.value) > maxVal) maxVal = Number(p.value);
+        let maxVal = valid[0].num;
+        for (let i = 1; i < valid.length; i++) {
+          if (valid[i].num > maxVal) maxVal = valid[i].num;
         }
         return { val: maxVal };
       }
@@ -1337,21 +1369,22 @@ export async function evaluateReportDocument(
       case 'MAX_TIME': {
         if (valid.length === 0) return { val: '--' };
         let best = valid[0];
-        for (const p of valid) {
-          if (Number(p.value) > Number(best.value)) best = p;
+        for (let i = 1; i < valid.length; i++) {
+          if (valid[i].num > best.num) best = valid[i];
         }
-        if (!best.time) return { val: '--' };
+        const t = best.pt.time;
+        if (!t) return { val: '--' };
         if (isMultiDaySpan) {
-          return { val: best.time.length >= 16 ? best.time.slice(5, 16) : best.time };
+          return { val: t.length >= 16 ? t.slice(5, 16) : t };
         }
-        return { val: best.time.length >= 19 ? best.time.slice(11, 19) : best.time };
+        return { val: t.length >= 19 ? t.slice(11, 19) : t };
       }
 
       case 'MIN_PT': {
         if (valid.length === 0) return { val: null };
-        let minVal = Number(valid[0].value);
-        for (const p of valid) {
-          if (Number(p.value) < minVal) minVal = Number(p.value);
+        let minVal = valid[0].num;
+        for (let i = 1; i < valid.length; i++) {
+          if (valid[i].num < minVal) minVal = valid[i].num;
         }
         return { val: minVal };
       }
@@ -1359,19 +1392,23 @@ export async function evaluateReportDocument(
       case 'MIN_TIME': {
         if (valid.length === 0) return { val: '--' };
         let best = valid[0];
-        for (const p of valid) {
-          if (Number(p.value) < Number(best.value)) best = p;
+        for (let i = 1; i < valid.length; i++) {
+          if (valid[i].num < best.num) best = valid[i];
         }
-        if (!best.time) return { val: '--' };
+        const t = best.pt.time;
+        if (!t) return { val: '--' };
         if (isMultiDaySpan) {
-          return { val: best.time.length >= 16 ? best.time.slice(5, 16) : best.time };
+          return { val: t.length >= 16 ? t.slice(5, 16) : t };
         }
-        return { val: best.time.length >= 19 ? best.time.slice(11, 19) : best.time };
+        return { val: t.length >= 19 ? t.slice(11, 19) : t };
       }
 
       case 'AVG_PT': {
         if (valid.length === 0) return { val: null };
-        const sum = valid.reduce((acc, p) => acc + Number(p.value), 0);
+        let sum = 0;
+        for (let i = 0; i < valid.length; i++) {
+          sum += valid[i].num;
+        }
         return { val: sum / valid.length };
       }
 
@@ -1380,10 +1417,10 @@ export async function evaluateReportDocument(
 
       case 'PEAK_VALLEY_DIFF': {
         if (valid.length === 0) return { val: null };
-        let maxVal = Number(valid[0].value);
-        let minVal = Number(valid[0].value);
-        for (const p of valid) {
-          const v = Number(p.value);
+        let maxVal = valid[0].num;
+        let minVal = valid[0].num;
+        for (let i = 1; i < valid.length; i++) {
+          const v = valid[i].num;
           if (v > maxVal) maxVal = v;
           if (v < minVal) minVal = v;
         }
@@ -1395,16 +1432,18 @@ export async function evaluateReportDocument(
         if (desc.ratedCapacity === undefined || isNaN(desc.ratedCapacity) || desc.ratedCapacity <= 0) {
           return { val: null, err: '#DIV/0!' };
         }
-        const sum = valid.reduce((acc, p) => acc + Number(p.value), 0);
-        const avg = sum / valid.length;
-        return { val: (avg / desc.ratedCapacity) * 100 };
+        let sum = 0;
+        for (let i = 0; i < valid.length; i++) {
+          sum += valid[i].num;
+        }
+        return { val: (sum / valid.length / desc.ratedCapacity) * 100 };
       }
 
       case 'PASS_RATE': {
         if (valid.length === 0) return { val: null };
         let pass = 0;
-        for (const p of valid) {
-          const v = Number(p.value);
+        for (let i = 0; i < valid.length; i++) {
+          const v = valid[i].num;
           const okLow = desc.lowerLimit === undefined || v >= desc.lowerLimit;
           const okHigh = desc.upperLimit === undefined || v <= desc.upperLimit;
           if (okLow && okHigh) pass++;
@@ -1415,8 +1454,8 @@ export async function evaluateReportDocument(
       case 'OVER_LIMIT_CNT': {
         if (valid.length === 0) return { val: null };
         let over = 0;
-        for (const p of valid) {
-          const v = Number(p.value);
+        for (let i = 0; i < valid.length; i++) {
+          const v = valid[i].num;
           const below = desc.lowerLimit !== undefined && v < desc.lowerLimit;
           const above = desc.upperLimit !== undefined && v > desc.upperLimit;
           if (below || above) over++;
@@ -1916,7 +1955,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
       },
       '1,0': {
         raw: '遥测 / 电度运行统计报表',
-        style: { fontSize: 11, align: 'center', border: false, color: '#475569' }
+        style: { fontSize: 11, align: 'center', border: false, color: '#1e293b' }
       }
     };
     return {
@@ -1948,7 +1987,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
     };
     cells['1,0'] = {
       raw: '遥测整点采样数据及日极值均值统计',
-      style: { fontSize: 11, align: 'center', border: false, color: '#475569' }
+      style: { fontSize: 11, align: 'center', border: false, color: '#1e293b' }
     };
 
     cells['2,0'] = {
@@ -1970,7 +2009,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
         };
       }
       cells[`27,${c}`] = { raw: `=MAX_PT(${pt.id})`, style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#be123c', decimals: 2 } };
-      cells[`28,${c}`] = { raw: `=MAX_TIME(${pt.id})`, style: { align: 'center', bgColor: '#fffbeb', color: '#64748b' } };
+      cells[`28,${c}`] = { raw: `=MAX_TIME(${pt.id})`, style: { align: 'center', bgColor: '#fffbeb', color: '#1e293b' } };
       cells[`29,${c}`] = { raw: `=MIN_PT(${pt.id})`, style: { bold: true, align: 'center', bgColor: '#f0f9ff', color: '#0369a1', decimals: 2 } };
       cells[`30,${c}`] = { raw: `=AVG_PT(${pt.id})`, style: { bold: true, align: 'center', bgColor: '#f1f5f9', decimals: 2 } };
     });
@@ -1992,7 +2031,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
       }
       const sumLetter = colIndexToLetter(sumCol);
       cells[`27,${sumCol}`] = { raw: `=MAX(${sumLetter}4:${sumLetter}27)`, style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#be123c', decimals: 2 } };
-      cells[`28,${sumCol}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#94a3b8' } };
+      cells[`28,${sumCol}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#334155' } };
       cells[`29,${sumCol}`] = { raw: `=MIN(${sumLetter}4:${sumLetter}27)`, style: { bold: true, align: 'center', bgColor: '#f0f9ff', color: '#0369a1', decimals: 2 } };
       cells[`30,${sumCol}`] = { raw: `=AVERAGE(${sumLetter}4:${sumLetter}27)`, style: { bold: true, align: 'center', bgColor: '#f1f5f9', decimals: 2 } };
     }
@@ -2004,7 +2043,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
       };
     }
     cells['27,0'] = { raw: '日最大值', style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#be123c' } };
-    cells['28,0'] = { raw: '最大时刻', style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#64748b' } };
+    cells['28,0'] = { raw: '最大时刻', style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#1e293b' } };
     cells['29,0'] = { raw: '日最小值', style: { bold: true, align: 'center', bgColor: '#f0f9ff', color: '#0369a1' } };
     cells['30,0'] = { raw: '日平均值', style: { bold: true, align: 'center', bgColor: '#f1f5f9' } };
 
@@ -2041,7 +2080,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
     };
     cells['1,0'] = {
       raw: '分时表底码示值与时段净电量统计',
-      style: { fontSize: 11, align: 'center', border: false, color: '#475569' }
+      style: { fontSize: 11, align: 'center', border: false, color: '#1e293b' }
     };
     cells['2,0'] = { raw: '时刻', style: { bold: true, align: 'center', bgColor: '#eae4d6' } };
 
@@ -2062,7 +2101,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
         const r = 4 + h;
         cells[`${r},${cBase}`] = { raw: `=DD(${pt.id}, "@ROW")`, style: { align: 'center', decimals: 2 } };
         if (h === 0) {
-          cells[`${r},${cInc}`] = { raw: '--', style: { align: 'center', color: '#94a3b8' } };
+          cells[`${r},${cInc}`] = { raw: '--', style: { align: 'center', color: '#334155' } };
         } else {
           cells[`${r},${cInc}`] = {
             raw: `=IF(${baseColLetter}${r + 1}>=${baseColLetter}${r}, ${baseColLetter}${r + 1}-${baseColLetter}${r}, "--")`,
@@ -2126,7 +2165,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
     };
     cells['1,0'] = {
       raw: '="统计月份：" & PERIOD_TEXT() & "（本月共 " & DAYS_IN_MONTH() & " 天）｜ 每日极值、均值与峰谷差统计"',
-      style: { fontSize: 11, align: 'center', border: false, color: '#475569' }
+      style: { fontSize: 11, align: 'center', border: false, color: '#1e293b' }
     };
     cells['2,0'] = { raw: '日期', style: { bold: true, align: 'center', bgColor: '#eae4d6' } };
 
@@ -2138,7 +2177,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
       };
     }
     cells['35,0'] = { raw: '月最大值', style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#be123c' } };
-    cells['36,0'] = { raw: '最大时刻', style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#64748b' } };
+    cells['36,0'] = { raw: '最大时刻', style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#1e293b' } };
     cells['37,0'] = { raw: '月最小值', style: { bold: true, align: 'center', bgColor: '#f0f9ff', color: '#0369a1' } };
     cells['38,0'] = { raw: '月平均值', style: { bold: true, align: 'center', bgColor: '#f1f5f9' } };
 
@@ -2172,10 +2211,10 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
       cells[`35,${cBase + 2}`] = { raw: `=MAX(${avgColL}5:${avgColL}35)`, style: { bold: true, align: 'center', bgColor: '#fffbeb', decimals: 2 } };
       cells[`35,${cBase + 3}`] = { raw: `=MAX(${diffColL}5:${diffColL}35)`, style: { bold: true, align: 'center', bgColor: '#fffbeb', decimals: 2 } };
 
-      cells[`36,${cBase}`] = { raw: `=MAX_TIME(${pid})`, style: { align: 'center', bgColor: '#fffbeb', color: '#64748b' } };
-      cells[`36,${cBase + 1}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#94a3b8' } };
-      cells[`36,${cBase + 2}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#94a3b8' } };
-      cells[`36,${cBase + 3}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#94a3b8' } };
+      cells[`36,${cBase}`] = { raw: `=MAX_TIME(${pid})`, style: { align: 'center', bgColor: '#fffbeb', color: '#1e293b' } };
+      cells[`36,${cBase + 1}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#334155' } };
+      cells[`36,${cBase + 2}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#334155' } };
+      cells[`36,${cBase + 3}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#334155' } };
 
       cells[`37,${cBase}`] = { raw: `=MIN(${maxColL}5:${maxColL}35)`, style: { bold: true, align: 'center', bgColor: '#f0f9ff', decimals: 2 } };
       cells[`37,${cBase + 1}`] = { raw: `=MIN_PT(${pid})`, style: { bold: true, align: 'center', bgColor: '#f0f9ff', color: '#0369a1', decimals: 2 } };
@@ -2220,7 +2259,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
     };
     cells['1,0'] = {
       raw: '="统计月份：" & PERIOD_TEXT() & "（共 " & DAYS_IN_MONTH() & " 天）｜ 每日表底码起止值与日/月累计电量核算"',
-      style: { fontSize: 11, align: 'center', border: false, color: '#475569' }
+      style: { fontSize: 11, align: 'center', border: false, color: '#1e293b' }
     };
     cells['2,0'] = { raw: '日期', style: { bold: true, align: 'center', bgColor: '#eae4d6' } };
 
@@ -2261,16 +2300,16 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
         };
       }
 
-      cells[`35,${cBase}`] = { raw: `=DD(${pid}, "MONTH_START")`, style: { align: 'center', bgColor: '#ecfdf5', color: '#475569', decimals: 2 } };
-      cells[`35,${cBase + 1}`] = { raw: `=DD(${pid}, "MONTH_END")`, style: { align: 'center', bgColor: '#ecfdf5', color: '#475569', decimals: 2 } };
+      cells[`35,${cBase}`] = { raw: `=DD(${pid}, "MONTH_START")`, style: { align: 'center', bgColor: '#ecfdf5', color: '#1e293b', decimals: 2 } };
+      cells[`35,${cBase + 1}`] = { raw: `=DD(${pid}, "MONTH_END")`, style: { align: 'center', bgColor: '#ecfdf5', color: '#1e293b', decimals: 2 } };
       cells[`35,${cBase + 2}`] = { raw: `=SUM(${incL}5:${incL}35)`, style: { bold: true, align: 'center', bgColor: '#ecfdf5', color: '#047857', decimals: 2 } };
 
-      cells[`36,${cBase}`] = { raw: '--', style: { align: 'center', bgColor: '#f1f5f9', color: '#94a3b8' } };
-      cells[`36,${cBase + 1}`] = { raw: '--', style: { align: 'center', bgColor: '#f1f5f9', color: '#94a3b8' } };
+      cells[`36,${cBase}`] = { raw: '--', style: { align: 'center', bgColor: '#f1f5f9', color: '#334155' } };
+      cells[`36,${cBase + 1}`] = { raw: '--', style: { align: 'center', bgColor: '#f1f5f9', color: '#334155' } };
       cells[`36,${cBase + 2}`] = { raw: `=AVERAGE(${incL}5:${incL}35)`, style: { bold: true, align: 'center', bgColor: '#f1f5f9', decimals: 2 } };
 
-      cells[`37,${cBase}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#94a3b8' } };
-      cells[`37,${cBase + 1}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#94a3b8' } };
+      cells[`37,${cBase}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#334155' } };
+      cells[`37,${cBase + 1}`] = { raw: '--', style: { align: 'center', bgColor: '#fffbeb', color: '#334155' } };
       cells[`37,${cBase + 2}`] = { raw: `=MAX(${incL}5:${incL}35)`, style: { bold: true, align: 'center', bgColor: '#fffbeb', color: '#be123c', decimals: 2 } };
     }
 
@@ -2317,7 +2356,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
     };
     cells['1,0'] = {
       raw: '="考核月份：" & PERIOD_TEXT() & "（共 " & DAYS_IN_MONTH() & " 天）｜ 全月极值、峰谷差、越限点次与合格率汇总"',
-      style: { fontSize: 11, align: 'center', border: false, color: '#475569' }
+      style: { fontSize: 11, align: 'center', border: false, color: '#1e293b' }
     };
 
     const headers = ['序号', '设备名称', '测点名称', '单位', '月最大值', '最大发生时间', '月最小值', '月平均值', '越限点次', '月合格率(%)'];
@@ -2327,12 +2366,12 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
 
     pick.forEach((pt, idx) => {
       const r = 3 + idx;
-      cells[`${r},0`] = { raw: String(idx + 1), style: { align: 'center', color: '#64748b' } };
+      cells[`${r},0`] = { raw: String(idx + 1), style: { align: 'center', color: '#1e293b' } };
       cells[`${r},1`] = { raw: pt.devName, style: { align: 'center' } };
       cells[`${r},2`] = { raw: pt.name, style: { bold: true, align: 'center' } };
       cells[`${r},3`] = { raw: pt.unit || '-', style: { align: 'center' } };
       cells[`${r},4`] = { raw: `=MAX_PT(${pt.id})`, style: { align: 'center', bold: true, color: '#be123c', decimals: 2 } };
-      cells[`${r},5`] = { raw: `=MAX_TIME(${pt.id})`, style: { align: 'center', color: '#475569' } };
+      cells[`${r},5`] = { raw: `=MAX_TIME(${pt.id})`, style: { align: 'center', color: '#1e293b' } };
       cells[`${r},6`] = { raw: `=MIN_PT(${pt.id})`, style: { align: 'center', bold: true, color: '#0369a1', decimals: 2 } };
       cells[`${r},7`] = { raw: `=AVG_PT(${pt.id})`, style: { align: 'center', decimals: 2 } };
       cells[`${r},8`] = { raw: `=OVER_LIMIT_CNT(${pt.id}, 0, 500)`, style: { align: 'center', color: '#b45309', decimals: 0 } };
@@ -2362,7 +2401,7 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
   const rowCount = Math.max(10, 4 + pick.length);
   const cells: Record<string, CellData> = {};
   cells['0,0'] = { raw: `${stationTitle} 设备运行极值与均值统计表`, style: { bold: true, fontSize: 16, align: 'center', border: false } };
-  cells['1,0'] = { raw: '统计周期内设备运行极值、极值时刻及平均值汇总', style: { fontSize: 11, align: 'center', border: false, color: '#475569' } };
+  cells['1,0'] = { raw: '统计周期内设备运行极值、极值时刻及平均值汇总', style: { fontSize: 11, align: 'center', border: false, color: '#1e293b' } };
 
   const headers = ['序号', '设备名称', '测点名称', '单位', '最大值', '最大时刻', '最小值', '最小时刻', '均值'];
   headers.forEach((h, c) => {
@@ -2371,14 +2410,14 @@ export function buildStarterTemplate(key: StarterTemplateKey, facilities: ScadaF
 
   pick.forEach((pt, idx) => {
     const r = 3 + idx;
-    cells[`${r},0`] = { raw: String(idx + 1), style: { align: 'center', color: '#64748b' } };
+    cells[`${r},0`] = { raw: String(idx + 1), style: { align: 'center', color: '#1e293b' } };
     cells[`${r},1`] = { raw: pt.devName, style: { align: 'center' } };
     cells[`${r},2`] = { raw: pt.name, style: { bold: true, align: 'center' } };
     cells[`${r},3`] = { raw: pt.unit || '-', style: { align: 'center' } };
     cells[`${r},4`] = { raw: `=MAX_PT(${pt.id})`, style: { align: 'center', bold: true, color: '#be123c', decimals: 2 } };
-    cells[`${r},5`] = { raw: `=MAX_TIME(${pt.id})`, style: { align: 'center', color: '#475569' } };
+    cells[`${r},5`] = { raw: `=MAX_TIME(${pt.id})`, style: { align: 'center', color: '#1e293b' } };
     cells[`${r},6`] = { raw: `=MIN_PT(${pt.id})`, style: { align: 'center', bold: true, color: '#0369a1', decimals: 2 } };
-    cells[`${r},7`] = { raw: `=MIN_TIME(${pt.id})`, style: { align: 'center', color: '#475569' } };
+    cells[`${r},7`] = { raw: `=MIN_TIME(${pt.id})`, style: { align: 'center', color: '#1e293b' } };
     cells[`${r},8`] = { raw: `=AVG_PT(${pt.id})`, style: { align: 'center', decimals: 2 } };
   });
 

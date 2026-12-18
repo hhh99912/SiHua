@@ -37,10 +37,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ChevronLeft,
-  Printer,
   ZoomIn,
   ZoomOut,
-  RotateCcw,
   Home,
   Folder,
   Terminal,
@@ -58,11 +56,11 @@ import { currentUser, canEditCanvas, isLoggedIn } from '../utils/auth';
 import {
   fetchScadaRealtime,
   getAssociatedPointIdsFromComponents,
-  getAllPointIdsFromFacilities,
-  scadaFacilities,
   invalidateAssociatedPointsCache,
   isComponentBoundToControlOrRegulation,
   findScadaPointDef,
+  findScadaDeviceById,
+  scadaConfigVersion,
   getFastLiveYc,
   getFastLiveYx,
   getFastLiveDd,
@@ -83,6 +81,13 @@ import ScadaTeleRegulationModal from './ScadaTeleRegulationModal.vue';
 import ScadaRealtimeCurveModal from './ScadaRealtimeCurveModal.vue';
 import ScadaHistoryCurveModal from './ScadaHistoryCurveModal.vue';
 import { windowToggleFullscreen } from '../utils/platform';
+import {
+  getSystemMuteState,
+  setSystemMuteState,
+  subscribeSystemMuteChanged
+} from '../utils/systemAudio';
+import { configuredIconName, isBaseConfigLoaded, fetchBaseConfig } from '../utils/cfgFileService';
+import BrandLogoIcon from './BrandLogoIcon.vue';
 
 interface Props {
   screen?: ScreenConfig;
@@ -225,24 +230,24 @@ const handlePrevScreen = () => {
   if (!props.screens || props.screens.length <= 1) return;
   const idx = props.screens.findIndex(s => s.id === props.activeScreenId);
   const prevIdx = (idx - 1 + props.screens.length) % props.screens.length;
-  emit('switch:screen', props.screens[prevIdx].id);
+  emit('switch:screen', props.screens[prevIdx].name || props.screens[prevIdx].id);
 };
 
 const handleNextScreen = () => {
   if (!props.screens || props.screens.length <= 1) return;
   const idx = props.screens.findIndex(s => s.id === props.activeScreenId);
   const nextIdx = (idx + 1) % props.screens.length;
-  emit('switch:screen', props.screens[nextIdx].id);
+  emit('switch:screen', props.screens[nextIdx].name || props.screens[nextIdx].id);
 };
 
 const handleHomeScreen = () => {
   let targetScreen = null;
-  if (props.indexScreenId) {
-    targetScreen = props.screens?.find(s => s.id === props.indexScreenId);
-  }
-  if (!targetScreen && props.indexScreenName) {
+  if (props.indexScreenName) {
     const targetName = props.indexScreenName.trim().toLowerCase();
     targetScreen = props.screens?.find(s => s.name.trim().toLowerCase() === targetName);
+  }
+  if (!targetScreen && props.indexScreenId) {
+    targetScreen = props.screens?.find(s => s.id === props.indexScreenId);
   }
   if (!targetScreen) {
     targetScreen = props.screens?.find(s => 
@@ -256,7 +261,7 @@ const handleHomeScreen = () => {
     targetScreen = props.screens[0];
   }
   if (targetScreen) {
-    emit('switch:screen', targetScreen.id);
+    emit('switch:screen', targetScreen.name || targetScreen.id);
   }
 };
 
@@ -369,8 +374,9 @@ const handleCompClick = (e: MouseEvent, comp: ScreenComponent) => {
 };
 
 // 测点与遥信变位闪烁提取 (严格支持单图元、复合图元、电气图元与返校点所有关联遥信)
-const getComponentAllYxIds = (comp: ScreenComponent): number[] => {
-  if (!comp) return [];
+const getComponentAllYxIds = (comp: ScreenComponent, visited = new WeakSet<object>()): number[] => {
+  if (!comp || typeof comp !== 'object' || visited.has(comp)) return [];
+  visited.add(comp);
   const ids = new Set<number>();
   const mapping = comp.data?.mapping || {};
   const customProps = comp.customProps || {};
@@ -442,7 +448,8 @@ const getComponentAllYxIds = (comp: ScreenComponent): number[] => {
   }
 
   // 5. 电气开关类图元设备关联返校点
-  if (['elec-breaker', 'elec-disconnector', 'elec-grounding', 'elec-handcart'].includes(comp.type) || comp.type.startsWith('elec-')) {
+  const compTypeStr = typeof comp.type === 'string' ? comp.type : String(comp.type || '');
+  if (['elec-breaker', 'elec-disconnector', 'elec-grounding', 'elec-handcart'].includes(compTypeStr) || compTypeStr.startsWith('elec-')) {
     const bound = isComponentBoundToControlOrRegulation(comp);
     if (bound.targetVerificationPointId) {
       ids.add(bound.targetVerificationPointId);
@@ -452,7 +459,7 @@ const getComponentAllYxIds = (comp: ScreenComponent): number[] => {
   // 6. 复合图元子部件 (递归提取子部件关联遥信)
   if (Array.isArray(comp.children) && comp.children.length > 0) {
     for (const child of comp.children) {
-      const childIds = getComponentAllYxIds(child as ScreenComponent);
+      const childIds = getComponentAllYxIds(child as ScreenComponent, visited);
       childIds.forEach(id => ids.add(id));
     }
   }
@@ -465,14 +472,58 @@ const getComponentYxPointId = (comp: ScreenComponent): number | null => {
   return all.length > 0 ? all[0] : null;
 };
 
+// 表格/光子牌组件内部单元格关联的遥信点（各自独立闪烁，整表容器不整体闪烁，但参与【画面清闪】与闪烁计数）
+const getTableComponentYxIds = (comp: ScreenComponent): number[] => {
+  if (!comp) return [];
+  const cells = comp.customProps?.cells;
+  if (!Array.isArray(cells)) return [];
+  const isBoard = comp.type === 'metric-yx-board';
+  const ids: number[] = [];
+  for (let r = 0; r < cells.length; r++) {
+    const row = cells[r];
+    if (!Array.isArray(row)) continue;
+    for (let c = 0; c < row.length; c++) {
+      const cell = row[c];
+      if (!cell || cell.mode !== 'point' || !cell.pointId) continue;
+      const pid = Number(cell.pointId);
+      if (isNaN(pid) || pid <= 0) continue;
+      if (
+        isBoard ||
+        cell.category === 'yx' ||
+        (pid >= 61000000 && pid <= 61999999) ||
+        findScadaPointDef(pid).category === 'yx'
+      ) {
+        ids.push(pid);
+      }
+    }
+  }
+  return ids;
+};
+
+// 缓存每个图元关联的遥信 ID 映射表，避免 1s 时钟刷新或鼠标移动时在模板 v-for 中反复解析返校点
+const compAllYxIdsMap = computed(() => {
+  const _cfgVer = scadaConfigVersion.value;
+  const map = new Map<string, number[]>();
+  for (const comp of effectiveComponents.value) {
+    if (!comp || !comp.id) continue;
+    if (comp.type === 'metric-yx-board' || comp.type === 'metric-data-table') continue;
+    map.set(comp.id, getComponentAllYxIds(comp));
+  }
+  return map;
+});
+
 /**
  * 判断图元当前是否闪烁：严格依据遥信信息中的 status (status 7~12 闪烁，0 正常)
  * 具备响应式 flashingVersion 追踪，确保清闪与变位时 100% 触发 Vue 视图重绘
+ * 注意：表格/光子牌由内部单元格各自独立闪烁，避免整张表一起闪烁
  */
 const isCompFlashing = (comp: ScreenComponent): boolean => {
+  if (comp.type === 'metric-yx-board' || comp.type === 'metric-data-table') {
+    return false;
+  }
   // 关键：强制读取 flashingVersion 建立 Vue 响应式依赖追踪
   const _ = flashingVersion.value;
-  const yxIds = getComponentAllYxIds(comp);
+  const yxIds = compAllYxIdsMap.value.get(comp.id) || [];
   for (let i = 0; i < yxIds.length; i++) {
     if (isPointFlashing(yxIds[i])) return true;
   }
@@ -483,12 +534,17 @@ const isCompFlashing = (comp: ScreenComponent): boolean => {
   return false;
 };
 
-// 收集本画面展示的所有遥信 ID (当前画面打开时按需汇聚)
+// 收集本画面展示的所有遥信 ID (当前画面打开时按需汇聚，复用 compAllYxIdsMap 避免重复递归遍历)
 const currentScreenYxIds = computed(() => {
   const set = new Set<number>();
   for (const comp of effectiveComponents.value) {
-    const ids = getComponentAllYxIds(comp);
+    if (!comp) continue;
+    const ids = (comp.id ? compAllYxIdsMap.value.get(comp.id) : undefined) || getComponentAllYxIds(comp);
     ids.forEach(id => set.add(id));
+    if (comp.type === 'metric-yx-board' || comp.type === 'metric-data-table') {
+      const tableYxIds = getTableComponentYxIds(comp);
+      tableYxIds.forEach(id => set.add(id));
+    }
   }
   return Array.from(set);
 });
@@ -514,10 +570,6 @@ const handleClearAllFlash = async () => {
   closeContextMenu();
 };
 
-const handlePrintScreen = () => {
-  window.print();
-};
-
 // GE-SCADA Left Bay Tree Navigation
 const isTreeCollapsed = ref(false);
 const treeSearchQuery = ref('');
@@ -525,6 +577,44 @@ const treeSearchQuery = ref('');
 // 实时全站告警弹窗状态 (支持嵌入 MDI 模式和独立预览模式)
 const showAlarmModal = ref(false);
 const isMuted = ref(false);
+let isTogglingSound = false;
+let isSyncingAudio = false;
+
+const syncPreviewAudioState = async () => {
+  if (isTogglingSound || isSyncingAudio) return;
+  isSyncingAudio = true;
+  try {
+    const res = await getSystemMuteState();
+    if (!isTogglingSound && (res.success || res.method === 'web-local')) {
+      isMuted.value = res.muted;
+    }
+  } finally {
+    isSyncingAudio = false;
+  }
+};
+
+const handleToggleSound = async () => {
+  if (isTogglingSound) return;
+  isTogglingSound = true;
+  const nextMuted = !isMuted.value;
+  isMuted.value = nextMuted;
+  try {
+    const res = await setSystemMuteState(nextMuted);
+    isMuted.value = res.muted;
+    if (!res.success && res.error) {
+      const actual = await getSystemMuteState();
+      if (actual.success) {
+        isMuted.value = actual.muted;
+      }
+    }
+  } finally {
+    isTogglingSound = false;
+  }
+};
+
+const handleWindowFocusAudioSync = () => {
+  void syncPreviewAudioState();
+};
 
 const handleOpenAlarm = () => {
   if (props.isEmbedded) {
@@ -581,7 +671,6 @@ const showScreenMenu = ref(false); // 底部画面快速切换菜单
 const currentTimeStr = ref('');
 const currentTimeSecondStr = ref('');
 let clockTimer: any = null;
-let gcTimer: any = null;
 const updateClock = () => {
   const d = new Date();
   const year = d.getFullYear();
@@ -709,7 +798,7 @@ const triggerImmediateRealtimePoll = () => {
   }
 };
 
-// Handle Reload Current Screen (完全重新加载当前画面：销毁并重建所有图形组件，不用任何遗留)
+// Handle Reload Current Screen (完全重新加载当前画面：先同步读取最新磁盘画面，再单次重建画布并仅刷新当前画面测点)
 const handleReloadCurrentScreen = async () => {
   if (isTriggeringScada.value) return;
   isTriggeringScada.value = true;
@@ -719,32 +808,65 @@ const handleReloadCurrentScreen = async () => {
     hoverTooltip.value = null;
     contextMenu.value.visible = false;
     clearTimeout(hoverTimer);
-    localReloadGen.value++;
-    emit('reload:current-screen');
     invalidateAssociatedPointsCache();
-    await nextTick();
-    // 等待父容器从磁盘彻底重新读取 JSON 并更新 reloadKey 与 components
-    if (props.reloadKey === prevReloadKey) {
-      await new Promise(resolve => setTimeout(resolve, 180));
+
+    if (props.isEmbedded) {
+      emit('reload:current-screen');
+      if (props.reloadKey === prevReloadKey) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          let stopWatch: (() => void) | null = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (stopWatch) {
+              const fn = stopWatch;
+              queueMicrotask(() => fn());
+            }
+            resolve();
+          };
+          const timer = setTimeout(finish, 3000);
+          stopWatch = watch(
+            () => props.reloadKey,
+            (val) => {
+              if (val !== prevReloadKey) {
+                finish();
+              }
+            }
+          );
+        });
+      }
       await nextTick();
-    }
-    const { yc_ids, yx_ids, dd_ids } = getAssociatedPointIdsFromComponents(effectiveComponents.value, props.screens);
-    const targetYc = yc_ids.length > 0 ? yc_ids : getAllPointIdsFromFacilities(scadaFacilities.value).yc_ids;
-    const targetYx = yx_ids.length > 0 ? yx_ids : getAllPointIdsFromFacilities(scadaFacilities.value).yx_ids;
-    const targetDd = dd_ids && dd_ids.length > 0 ? dd_ids : getAllPointIdsFromFacilities(scadaFacilities.value).dd_ids;
-    const res = await fetchScadaRealtime({ yc_ids: targetYc, yx_ids: targetYx, dd_ids: targetDd });
-    if (res.success) {
+      if (props.reloadKey === prevReloadKey) {
+        localReloadGen.value++;
+        await nextTick();
+        const { yc_ids, yx_ids, dd_ids } = getAssociatedPointIdsFromComponents(effectiveComponents.value);
+        if (yc_ids.length + yx_ids.length + dd_ids.length > 0) {
+          await fetchScadaRealtime({ yc_ids, yx_ids, dd_ids });
+        }
+      }
       scadaTriggerStatus.value = '画面重新加载完成';
     } else {
-      scadaTriggerStatus.value = res.error || '重新加载完成';
+      localReloadGen.value++;
+      await nextTick();
+      const { yc_ids, yx_ids, dd_ids } = getAssociatedPointIdsFromComponents(effectiveComponents.value);
+      if (yc_ids.length + yx_ids.length + dd_ids.length > 0) {
+        const res = await fetchScadaRealtime({ yc_ids, yx_ids, dd_ids });
+        scadaTriggerStatus.value = res.success ? '画面重新加载完成' : (res.error || '重新加载完成');
+      } else {
+        scadaTriggerStatus.value = '画面重新加载完成';
+      }
     }
   } catch (err) {
     scadaTriggerStatus.value = '重新加载完成';
   } finally {
     setTimeout(() => {
-      isTriggeringScada.value = false;
-      scadaTriggerStatus.value = '';
-    }, 1200);
+      if (!isUnmounted) {
+        isTriggeringScada.value = false;
+        scadaTriggerStatus.value = '';
+      }
+    }, 600);
   }
 };
 const handleTriggerScadaRealtime = handleReloadCurrentScreen;
@@ -780,10 +902,10 @@ const contentBoundingBox = computed(() => {
   let maxY = -Infinity;
 
   for (const c of comps) {
-    const x = typeof c.x === 'number' ? c.x : 0;
-    const y = typeof c.y === 'number' ? c.y : 0;
-    const w = typeof c.width === 'number' && c.width > 0 ? c.width : 40;
-    const h = typeof c.height === 'number' && c.height > 0 ? c.height : 40;
+    const x = typeof c.x === 'number' && Number.isFinite(c.x) ? c.x : 0;
+    const y = typeof c.y === 'number' && Number.isFinite(c.y) ? c.y : 0;
+    const w = typeof c.width === 'number' && Number.isFinite(c.width) && c.width > 0 ? c.width : 40;
+    const h = typeof c.height === 'number' && Number.isFinite(c.height) && c.height > 0 ? c.height : 40;
 
     if (x < minX) minX = x;
     if (y < minY) minY = y;
@@ -846,6 +968,13 @@ const scaleRatio = computed(() => {
   return { scaleX: s, scaleY: s };
 });
 
+const effectivePreviewScale = computed(() => (Math.abs(fitScale.value - 1) > 0.002 ? fitScale.value : 1));
+const scaledStageWidth = computed(() => Math.round(contentBoundingBox.value.width * fitScale.value));
+const scaledStageLeftMargin = computed(() => {
+  const innerAvailW = Math.max(0, viewportWidth.value - 16);
+  return Math.floor((innerAvailW - scaledStageWidth.value) / 2);
+});
+
 const toggleBrowserFullscreen = async () => {
   if (typeof window !== 'undefined' && (window as any).electronAPI?.isElectron) {
     const res = await windowToggleFullscreen();
@@ -905,12 +1034,14 @@ const handleExitToEditor = () => {
   emit('exit:to-editor');
 };
 
-// Component click handler for screen jump & interaction actions (单机仅处理画面跳转与超链接，遥控遥调通过右键菜单执行)
+// Component click handler for screen jump & interaction actions (单击仅处理画面跳转与超链接，遥控遥调通过右键菜单执行)
 const handlePreviewCompClick = (comp: ScreenComponent) => {
+  if (comp.type === 'ctrl-button') return;
   const act = comp.data?.action;
+  const jumpTarget = String(act?.targetScreenName || comp.customProps?.targetScreenName || act?.targetScreenId || '').trim();
 
-  if ((act?.type === 'jump-screen' || act?.type === 'switch-screen') && act.targetScreenId) {
-    emit('switch:screen', act.targetScreenId);
+  if ((act?.type === 'jump-screen' || act?.type === 'switch-screen') && jumpTarget) {
+    emit('switch:screen', jumpTarget);
     return;
   } else if (act?.type === 'link' && act.url) {
     try {
@@ -1012,31 +1143,11 @@ const resolveComponentPointInfo = (comp: ScreenComponent) => {
     if (!pointCategory) pointCategory = pointDef.category;
   }
 
-  if (!bayName || !devName) {
-    for (const fac of scadaFacilities.value || []) {
-      for (const b of fac.bays || []) {
-        for (const d of b.devices || b.cb_devices || []) {
-          if (deviceId && String(d.dev_id || d.id) === String(deviceId)) {
-            if (!bayName) bayName = b.name || b.bay_name || '';
-            if (!devName) devName = d.name || d.dev_name || '';
-          }
-          const pts = [
-            ...(d.yc_list || d.yc_points || []),
-            ...(d.yx_list || d.yx_points || []),
-            ...(d.yk_list || d.yk_points || []),
-            ...(d.yt_list || d.yt_points || []),
-            ...(d.dd_list || d.dd_points || [])
-          ];
-          const found = pts.find(p => p.id === Number(pointId));
-          if (found) {
-            if (!bayName) bayName = b.name || b.bay_name || '';
-            if (!devName) devName = d.name || d.dev_name || '';
-            if (!pointName) pointName = found.name || '';
-            if (found.unit) unit = found.unit;
-            break;
-          }
-        }
-      }
+  if ((!bayName || !devName) && deviceId) {
+    const devHit = findScadaDeviceById(deviceId);
+    if (devHit) {
+      if (!bayName) bayName = devHit.bay?.name || devHit.bay?.bay_name || '';
+      if (!devName) devName = devHit.device?.name || devHit.device?.dev_name || '';
     }
   }
 
@@ -1380,31 +1491,33 @@ watch(
 );
 
 let unlistenPreviewFullscreen: (() => void) | null = null;
+let unlistenPreviewAudioSync: (() => void) | null = null;
 
 onMounted(() => {
   window.addEventListener('resize', handleResize);
   window.addEventListener('keydown', handleKeyDown);
   window.addEventListener('keyup', handleKeyUp);
   window.addEventListener('blur', handleWindowBlur);
+  window.addEventListener('focus', handleWindowFocusAudioSync);
 
   if (typeof window !== 'undefined' && (window as any).electronAPI?.onFullscreenState) {
     unlistenPreviewFullscreen = (window as any).electronAPI.onFullscreenState((isFull: boolean) => {
       isBrowserFullscreen.value = isFull;
     });
   }
+  void syncPreviewAudioState();
+  void fetchBaseConfig();
+  unlistenPreviewAudioSync = subscribeSystemMuteChanged((muted) => {
+    if (!isTogglingSound) {
+      isMuted.value = muted;
+    }
+  });
   updateClock();
   updateScadaClock();
   clockTimer = setInterval(() => {
     updateClock();
     updateScadaClock();
   }, 1000);
-
-  // 夜间长周期运行防内存泄漏守护：每 60 秒触发一次 V8 垃圾回收 (需暴露 --expose-gc)
-  gcTimer = setInterval(() => {
-    if (typeof window !== 'undefined' && (window as any).gc) {
-      try { (window as any).gc(); } catch {}
-    }
-  }, 60000);
 
   // ResizeObserver for main viewport with requestAnimationFrame debouncing
   nextTick(() => {
@@ -1441,12 +1554,16 @@ onBeforeUnmount(() => {
     unlistenPreviewFullscreen();
     unlistenPreviewFullscreen = null;
   }
+  if (unlistenPreviewAudioSync) {
+    unlistenPreviewAudioSync();
+    unlistenPreviewAudioSync = null;
+  }
   window.removeEventListener('resize', handleResize);
   window.removeEventListener('keydown', handleKeyDown);
   window.removeEventListener('keyup', handleKeyUp);
   window.removeEventListener('blur', handleWindowBlur);
+  window.removeEventListener('focus', handleWindowFocusAudioSync);
   if (clockTimer) clearInterval(clockTimer);
-  if (gcTimer) clearInterval(gcTimer);
   if (scadaClockTimer) clearInterval(scadaClockTimer);
   if (realtimePollingTimer) {
     clearTimeout(realtimePollingTimer);
@@ -1480,14 +1597,23 @@ onBeforeUnmount(() => {
     <header class="h-11 bg-[#ebe4d4] border-b border-[#cfc5b0] px-3 flex items-center justify-between shrink-0 shadow-2xs z-30 text-slate-800 font-sans select-none tracking-wide">
       <!-- Left: KND科能达品牌标识 + 功能/配置/应用/视图菜单 + 快捷小工具群 -->
       <div class="flex items-center gap-2.5 min-w-0">
-        <!-- 品牌标识 (用户指定：(KND)科能达，红圈包裹更圆润) -->
-        <div class="flex items-center gap-2 pr-3 border-r border-[#cfc5b0] select-none shrink-0">
-          <div class="px-2 py-0.5 rounded-full bg-[#d81e06] text-white flex items-center justify-center font-bold text-xs shadow-2xs tracking-wide">
-            KND
-          </div>
-          <span class="text-[#d81e06] font-bold tracking-wide text-[17px]">
-            科能达
+        <!-- 品牌标识：cfg/base.json 配置 ICON_NAME(2~4汉字或8位以下英文) 时仅显示名称，默认显示 透明SVG + 科能达 -->
+        <div class="flex items-center justify-center h-7 gap-2 pr-3 border-r border-[#cfc5b0] select-none shrink-0">
+          <div v-if="!isBaseConfigLoaded" class="w-[82px] h-[26px] shrink-0" />
+          <span
+            v-else-if="configuredIconName"
+            class="inline-flex items-center justify-center h-[22px] text-[#d81e06] font-bold tracking-wide text-[17px] leading-none whitespace-nowrap"
+          >
+            {{ configuredIconName }}
           </span>
+          <template v-else>
+            <div class="inline-flex items-center justify-center w-[26px] h-[26px] shrink-0">
+              <BrandLogoIcon class="w-full h-full block" />
+            </div>
+            <span class="inline-flex items-center justify-center h-[22px] text-[#d81e06] font-bold tracking-wide text-[17px] leading-none">
+              科能达
+            </span>
+          </template>
         </div>
 
         <!-- SCADA 主下拉菜单群：功能、配置、应用、视图 (删除英文后缀) -->
@@ -1535,13 +1661,6 @@ onBeforeUnmount(() => {
                 >
                   <span>重新加载当前画面</span>
                   <span class="text-xs text-slate-400 font-mono">F5</span>
-                </button>
-                <button
-                  @click="handlePrintScreen(); closeTopMenus();"
-                  class="w-full px-3.5 py-2 text-left hover:bg-[#e4dcce] hover:text-sky-700 flex items-center justify-between cursor-pointer"
-                >
-                  <span>打印当前图纸</span>
-                  <span class="text-xs text-slate-400 font-mono">Ctrl+P</span>
                 </button>
               </div>
               <div class="py-1">
@@ -1592,7 +1711,7 @@ onBeforeUnmount(() => {
                   <span>五防主机 ({{ interlockStatus }})</span>
                 </button>
                 <button
-                  @click="isMuted = !isMuted; closeTopMenus();"
+                  @click="handleToggleSound(); closeTopMenus();"
                   class="w-full px-3.5 py-2 text-left hover:bg-[#e4dcce] hover:text-sky-700 flex items-center justify-between cursor-pointer"
                 >
                   <span>声音告警 ({{ isMuted ? '已静音' : '开启' }})</span>
@@ -1705,15 +1824,6 @@ onBeforeUnmount(() => {
             <ChevronRight class="w-4.5 h-4.5" />
           </button>
 
-          <!-- 打印画面 -->
-          <button
-            @click="handlePrintScreen"
-            class="p-1.5 rounded hover:bg-[#e4dcce] text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
-            title="打印当前画面"
-          >
-            <Printer class="w-4.5 h-4.5 text-slate-600" />
-          </button>
-
           <!-- 放大 (+) -->
           <button
             @click="handleZoomIn"
@@ -1723,6 +1833,29 @@ onBeforeUnmount(() => {
             <ZoomIn class="w-4.5 h-4.5" />
           </button>
 
+          <!-- 恢复 (恢复视图大小并居中) -->
+          <button
+            @click="handleResetZoom"
+            class="p-1.5 rounded hover:bg-[#e4dcce] text-slate-600 hover:text-sky-700 transition-colors cursor-pointer"
+            title="恢复视图大小并居中"
+          >
+            <svg
+              width="24"
+              height="24"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="square"
+              stroke-linejoin="miter"
+            >
+              <path d="M5 10H10V5" />
+              <path d="M14 5V10H19" />
+              <path d="M5 14H10V19" />
+              <path d="M14 19V14H19" />
+            </svg>
+          </button>
+
           <!-- 缩小 (-) -->
           <button
             @click="handleZoomOut"
@@ -1730,15 +1863,6 @@ onBeforeUnmount(() => {
             title="缩小接线图 (-)"
           >
             <ZoomOut class="w-4.5 h-4.5" />
-          </button>
-
-          <!-- 自适应 / 1:1 切换 (单图标式极简按钮) -->
-          <button
-            @click="scaleMode = scaleMode === 'fill' || scaleMode === 'fit' ? 'original' : 'fit'; userZoomFactor = 1;"
-            class="px-2 py-1 rounded hover:bg-[#e4dcce] text-slate-700 hover:text-slate-900 text-[13px] font-mono font-medium transition-colors cursor-pointer"
-            :title="scaleMode === 'original' ? '切换为自动适应' : '切换为 1:1 原尺寸'"
-          >
-            {{ scaleMode === 'original' ? '1:1' : '适应' }}
           </button>
 
           <!-- 重新加载当前画面 -->
@@ -1808,7 +1932,7 @@ onBeforeUnmount(() => {
           <div
             v-for="(s, index) in screens"
             :key="s.id"
-            @click="emit('switch:screen', s.id)"
+            @click="emit('switch:screen', s.name || s.id)"
             class="px-3 py-2 cursor-pointer transition-colors flex items-center justify-between text-[14px] border-b border-[#ded5bf] group"
             :class="s.id === activeScreenId 
               ? 'bg-[#e4dcce] text-sky-800 font-medium border-l-3 border-sky-600' 
@@ -1852,7 +1976,7 @@ onBeforeUnmount(() => {
       <!-- 留白部分直接继续用背景色填充，绝不拉伸失真，裁剪放大到适屏尺寸，左右居中，上对齐，支持快捷键缩放与平移 -->
       <main
         ref="mainViewportRef"
-        class="flex-1 relative overflow-hidden select-none flex flex-col items-center justify-start p-2 transition-colors canvas-bg-target"
+        class="flex-1 relative overflow-hidden select-none flex flex-col items-start justify-start p-2 transition-colors canvas-bg-target"
         :class="{
           'cursor-grab': (isSpacePressed || isCtrlPressed) && !isPanning,
           'cursor-grabbing': isPanning
@@ -1866,22 +1990,25 @@ onBeforeUnmount(() => {
         @mouseup="handleViewportMouseUp"
         @mouseleave="handleViewportMouseLeave"
       >
-        <!-- 外层定寸包裹容器：仅在主动拖拽平移时才应用 translate，避免创建多余离屏缓存层 -->
+        <!-- 外层定寸包裹容器：横向居中取整到精确整数物理像素，内部与图形编辑界面同步采用统一 2D 仿射变换矩阵，确保短小线条在预览态与编辑态拥有完全一致的像素网格对齐与清晰度 -->
         <div
           class="relative shrink-0"
           :style="{
-            width: `${Math.round(contentBoundingBox.width * fitScale)}px`,
-            height: `${Math.round(contentBoundingBox.height * fitScale)}px`,
-            transform: (panOffset.x !== 0 || panOffset.y !== 0) ? `translate(${Math.round(panOffset.x)}px, ${Math.round(panOffset.y)}px)` : undefined
+            marginLeft: `${scaledStageLeftMargin}px`,
+            width: `${scaledStageWidth}px`,
+            height: `${Math.round(contentBoundingBox.height * fitScale)}px`
           }"
         >
-          <!-- 内部原生排版缩放层：使用 Blink 原生 zoom 替代 transform: scale()，在光栅化前按最终物理像素重排字体/表格边框/SVG，彻底杜绝双线性缩放发虚 -->
+          <!-- 统一 2D 仿射变换矩阵缩放层（同步 CanvasEditor 渲染管线，消除 Blink CSS zoom 对短小线段边界的量化发虚与粗细不均） -->
           <div
-            class="absolute top-0 left-0 origin-top-left"
+            class="absolute top-0 left-0 origin-top-left transition-none"
             :style="{
               width: `${contentBoundingBox.width}px`,
               height: `${contentBoundingBox.height}px`,
-              zoom: Math.abs(fitScale - 1) > 0.002 ? fitScale : undefined,
+              transform: (panOffset.x !== 0 || panOffset.y !== 0 || effectivePreviewScale !== 1)
+                ? `translate(${Math.round(panOffset.x)}px, ${Math.round(panOffset.y)}px) scale(${effectivePreviewScale})`
+                : undefined,
+              transformOrigin: '0 0',
               backgroundColor: effectiveScreen.backgroundColor || '#080f1e',
               backgroundImage: effectiveScreen.backgroundImage ? `url(${effectiveScreen.backgroundImage})` : undefined,
               backgroundSize: 'cover',
@@ -1893,9 +2020,8 @@ onBeforeUnmount(() => {
               <div
                 v-for="comp in effectiveComponents"
                 :key="`${effectiveReloadKey}-${comp.id}`"
-                class="absolute scada-comp-item"
+                class="absolute scada-comp-item select-none"
                 :class="{
-                  'transition-all duration-100': comp.type !== 'chart-realtime-curve' && comp.type !== 'chart-realtime-bar',
                   'opacity-0 pointer-events-none': comp.visible === false,
                   'cursor-pointer': !isCtrlPressed && comp.data?.action && comp.data.action.type !== 'none',
                   'cursor-grab': isCtrlPressed && !isPanning,
@@ -1903,13 +2029,13 @@ onBeforeUnmount(() => {
                   'scada-yx-flashing': isCompFlashing(comp)
                 }"
                 :style="{
-                  left: `${(comp.x || 0) - contentBoundingBox.minX}px`,
-                  top: `${(comp.y || 0) - contentBoundingBox.minY}px`,
-                  width: `${comp.width}px`,
-                  height: `${comp.height}px`,
+                  left: `${(Number.isFinite(Number(comp.x)) ? Number(comp.x) : 0) - contentBoundingBox.minX}px`,
+                  top: `${(Number.isFinite(Number(comp.y)) ? Number(comp.y) : 0) - contentBoundingBox.minY}px`,
+                  width: `${Math.max(1, Number.isFinite(Number(comp.width)) ? Number(comp.width) : 10)}px`,
+                  height: `${Math.max(1, Number.isFinite(Number(comp.height)) ? Number(comp.height) : 10)}px`,
                   transform: comp.rotation ? `rotate(${comp.rotation}deg)` : undefined,
-                  zIndex: comp.zIndex || 1,
-                  contain: comp.type.startsWith('draw-') || comp.type.startsWith('chart-') || comp.category === 'basic' || comp.category === 'drawing' ? 'none' : 'layout style'
+                  transformOrigin: 'center center',
+                  zIndex: comp.zIndex || 1
                 }"
                 @mousedown="handleCompMouseDown($event)"
                 @click="handleCompClick($event, comp)"
@@ -1922,8 +2048,10 @@ onBeforeUnmount(() => {
                   :component="comp"
                   :datasets="datasets"
                   :preview-mode="true"
-                  :canvas-scale="1"
-                  :preview-zoom="Math.abs(fitScale - 1) > 0.002 ? fitScale : 1"
+                  :canvas-scale="effectivePreviewScale"
+                  :preview-zoom="1"
+                  :origin-x="(Number.isFinite(Number(comp.x)) ? Number(comp.x) : 0) - contentBoundingBox.minX"
+                  :origin-y="(Number.isFinite(Number(comp.y)) ? Number(comp.y) : 0) - contentBoundingBox.minY"
                   @jump:screen="emit('switch:screen', $event)"
                 />
               </div>
@@ -2141,7 +2269,7 @@ onBeforeUnmount(() => {
                 <button
                   v-for="s in screens"
                   :key="s.id"
-                  @click="emit('switch:screen', s.id); showScreenMenu = false;"
+                  @click="emit('switch:screen', s.name || s.id); showScreenMenu = false;"
                   class="w-full px-3.5 py-2 text-left hover:bg-[#e4dcce] hover:text-sky-700 flex items-center justify-between transition-colors cursor-pointer"
                   :class="{ 'bg-sky-50 text-sky-800 font-bold': s.id === activeScreenId }"
                 >
@@ -2160,7 +2288,7 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-3.5 text-[13px]">
           <!-- 消音按钮 -->
           <button
-            @click="isMuted = !isMuted"
+            @click="handleToggleSound"
             class="flex items-center justify-center p-1 hover:bg-black/5 rounded cursor-pointer transition-colors"
             :class="isMuted ? 'text-sky-600' : 'text-sky-600'"
             :title="isMuted ? '警报音已消音 (点击开启)' : '警报音正常 (点击消音)'"

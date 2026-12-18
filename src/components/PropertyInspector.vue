@@ -22,7 +22,7 @@ import {
   Table2
 } from 'lucide-vue-next';
 import { ScreenComponent, ScreenConfig, DatasetItem, ScreenItem, ScadaChartPoint } from '../types';
-import { scadaFacilities, findScadaPointDef, getScadaPointDisplayName } from '../utils/scadaClient';
+import { scadaFacilities, findScadaPointDef, getScadaPointDisplayName, invalidateAssociatedPointsCache } from '../utils/scadaClient';
 import { GB_STANDARD_SYMBOLS } from '../data/gbStandardSymbols';
 import { getCustomSymbols } from '../utils/customSymbolStorage';
 import ChartPointAssociationModal from './ChartPointAssociationModal.vue';
@@ -325,6 +325,8 @@ const handleTableModalSubmit = (payload: {
   showHeader: boolean;
   colHeaders: string[];
   colWidths: number[];
+  rowGap?: number;
+  tableHeight?: number;
   cells: any[][];
 }) => {
   if (!draftComponent.value) return;
@@ -335,6 +337,19 @@ const handleTableModalSubmit = (payload: {
   draftComponent.value.customProps.colHeaders = payload.colHeaders;
   draftComponent.value.customProps.colWidths = payload.colWidths;
   draftComponent.value.customProps.cells = payload.cells;
+  if (!isYxBoard.value && Array.isArray(payload.colWidths) && payload.colWidths.length > 0) {
+    const totalColW = payload.colWidths.reduce((sum, w) => sum + (Number(w) || 0), 0);
+    if (Number.isFinite(totalColW) && totalColW > 0) {
+      draftComponent.value.width = Math.max(4, Math.round(totalColW));
+    }
+  }
+  if (!isYxBoard.value && payload.rowGap !== undefined && Number.isFinite(Number(payload.rowGap))) {
+    draftComponent.value.customProps.rowGap = Math.max(0, Math.round(Number(payload.rowGap)));
+  }
+  if (!isYxBoard.value && payload.tableHeight !== undefined && Number.isFinite(Number(payload.tableHeight))) {
+    draftComponent.value.height = Math.max(24, Math.round(Number(payload.tableHeight)));
+  }
+  invalidateAssociatedPointsCache();
   showTableModal.value = false;
   commitChartDraftSilently();
 };
@@ -797,22 +812,45 @@ const controlButtonLabel = computed({
   }
 });
 
-// 按钮跳转目标画面双向绑定 (按钮唯一功能：界面跳转)
-const targetScreenId = computed({
+// 按钮跳转目标画面双向绑定 (按钮唯一功能：界面跳转，仅记录目标画面名称)
+const targetScreenName = computed({
   get: () => {
     if (!draftComponent.value) return '';
-    return draftComponent.value.customProps?.targetScreenId || draftComponent.value.data?.action?.targetScreenId || '';
+    const explicitName = (
+      draftComponent.value.customProps?.targetScreenName ||
+      draftComponent.value.data?.action?.targetScreenName ||
+      ''
+    ).trim();
+    if (explicitName) {
+      const matchedByName = props.screens?.find(
+        s => s.name.trim().toLowerCase() === explicitName.toLowerCase()
+      );
+      return matchedByName ? matchedByName.name : explicitName;
+    }
+    const legacyId = (
+      draftComponent.value.customProps?.targetScreenId ||
+      draftComponent.value.data?.action?.targetScreenId ||
+      ''
+    ).trim();
+    if (!legacyId) return '';
+    const matched = props.screens?.find(
+      s => s.id === legacyId || s.name.trim().toLowerCase() === legacyId.toLowerCase()
+    );
+    return matched ? matched.name : '';
   },
   set: (val: string) => {
     if (!draftComponent.value) return;
+    const screenName = (val || '').trim();
     if (!draftComponent.value.customProps) draftComponent.value.customProps = {};
-    draftComponent.value.customProps.targetScreenId = val;
+    draftComponent.value.customProps.targetScreenName = screenName;
+    delete draftComponent.value.customProps.targetScreenId;
     if (!draftComponent.value.data) draftComponent.value.data = { mapping: {} };
     if (!draftComponent.value.data.action) {
-      draftComponent.value.data.action = { type: 'jump-screen', targetScreenId: val };
+      draftComponent.value.data.action = { type: 'jump-screen', targetScreenName: screenName };
     } else {
       draftComponent.value.data.action.type = 'jump-screen';
-      draftComponent.value.data.action.targetScreenId = val;
+      draftComponent.value.data.action.targetScreenName = screenName;
+      delete draftComponent.value.data.action.targetScreenId;
     }
   }
 });
@@ -837,20 +875,20 @@ const textLabelContent = computed({
 </script>
 
 <template>
-  <!-- 宽度设定为 w-[328px]，尺寸紧凑精炼，凝思工控米白风格，纯黑高对比清晰字体 -->
+  <!-- 宽度设定为 w-[328px]，尺寸紧凑精炼，凝思工控米白风格，高对比清晰字体 -->
   <aside 
-    class="w-[328px] shrink-0 bg-[#ebe4d4] border-l-2 border-[#b8ad96] flex flex-col h-full text-black select-none z-30 shadow-2xl relative font-sans text-xs tracking-wide property-inspector-panel"
+    class="w-[328px] shrink-0 bg-[#ebe4d4] border-l-2 border-[#b8ad96] flex flex-col h-full text-slate-950 select-none z-30 shadow-2xl relative font-sans text-[12px] leading-snug property-inspector-panel"
     style="contain: layout style;"
   >
     <!-- 1. 属性检查器顶栏 -->
-    <div class="h-12 px-3 bg-[#e5decb] border-b border-[#cfc5b0] flex items-center justify-between shrink-0 text-black">
+    <div class="h-12 px-3 bg-[#e5decb] border-b border-[#cfc5b0] flex items-center justify-between shrink-0 text-slate-950">
       <div class="flex items-center gap-2 min-w-0">
-        <Settings2 class="w-4.5 h-4.5 text-sky-800 shrink-0 stroke-[2.2]" />
+        <Settings2 class="w-4 h-4 text-sky-800 shrink-0 stroke-[2]" />
         <div class="flex flex-col min-w-0">
-          <span class="text-xs font-extrabold text-black tracking-wide truncate">
+          <span class="text-[13px] font-semibold text-slate-950 truncate">
             组件属性
           </span>
-          <span class="text-[11px] text-[#5c5446] font-mono font-bold truncate">
+          <span class="text-[11.5px] text-slate-700 font-mono font-normal truncate">
             {{ selectedComponents.length > 1 ? `已选定 ${selectedComponents.length} 项图元` : (draftComponent?.name || '未选定图元') }}
           </span>
         </div>
@@ -859,17 +897,17 @@ const textLabelContent = computed({
       <div class="flex items-center gap-2">
         <span 
           v-if="isDirty"
-          class="flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-mono font-extrabold bg-amber-100 text-amber-900 border border-amber-500 animate-pulse"
+          class="flex items-center gap-1.5 px-2 py-0.5 rounded text-[11.5px] font-mono font-medium bg-amber-100 text-amber-900 border border-amber-500 animate-pulse"
         >
           <span class="w-2 h-2 rounded-full bg-amber-600"></span>
           未保存
         </span>
         <button
           @click="emit('close')"
-          class="w-7 h-7 rounded-md hover:bg-[#d4caaf] text-black flex items-center justify-center cursor-pointer transition-colors"
+          class="w-7 h-7 rounded-md hover:bg-[#d4caaf] text-slate-900 flex items-center justify-center cursor-pointer transition-colors"
           title="关闭属性面板"
         >
-          <X class="w-4.5 h-4.5 stroke-[2.2]" />
+          <X class="w-4 h-4 stroke-[2]" />
         </button>
       </div>
     </div>
@@ -878,22 +916,22 @@ const textLabelContent = computed({
     <div class="flex-1 overflow-y-auto px-3 py-3 space-y-3 custom-scrollbar pb-24">
       <!-- 多选模式处理 -->
       <div v-if="selectedComponents.length > 1" class="space-y-2.5">
-        <div class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md text-black shadow-2xs">
-          <div class="flex items-center gap-2 text-sky-800 font-extrabold mb-2 text-xs">
-            <Layers class="w-4 h-4 stroke-[2.2]" />
+        <div class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md text-slate-950 shadow-2xs">
+          <div class="flex items-center gap-2 text-sky-900 font-semibold mb-2 text-[12.5px]">
+            <Layers class="w-4 h-4 stroke-[2]" />
             <span>已选定 {{ selectedComponents.length }} 个图元</span>
           </div>
-          <div class="grid grid-cols-2 gap-2 text-xs font-bold pt-1">
+          <div class="grid grid-cols-2 gap-2 text-[12px] font-medium pt-1">
             <button
               @click="emit('group')"
-              class="px-2.5 py-1.5 rounded bg-[#dfd6bf] hover:bg-[#d4caaf] text-black border border-[#b8ad96] flex items-center justify-center gap-1.5 cursor-pointer font-extrabold transition-colors"
+              class="px-2.5 py-1.5 rounded bg-[#dfd6bf] hover:bg-[#d4caaf] text-slate-950 border border-[#b8ad96] flex items-center justify-center gap-1.5 cursor-pointer font-medium transition-colors"
             >
               <BookmarkPlus class="w-3.5 h-3.5 text-sky-800" />
               <span>组合 (Ctrl+G)</span>
             </button>
             <button
               @click="emit('delete', selectedComponents.map(c => c.id))"
-              class="px-2.5 py-1.5 rounded bg-[#dfd6bf] hover:bg-rose-100 text-rose-800 border border-rose-300 flex items-center justify-center gap-1.5 cursor-pointer font-extrabold transition-colors"
+              class="px-2.5 py-1.5 rounded bg-[#dfd6bf] hover:bg-rose-100 text-rose-800 border border-rose-300 flex items-center justify-center gap-1.5 cursor-pointer font-medium transition-colors"
             >
               <Trash2 class="w-3.5 h-3.5 text-rose-700" />
               <span>删除 (Del)</span>
@@ -907,62 +945,62 @@ const textLabelContent = computed({
         <!-- 基础属性卡片 -->
         <div class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <span class="text-xs font-extrabold text-sky-800">基础属性</span>
-            <span class="text-xs font-mono font-bold text-[#5c5446]">{{ draftComponent.id }}</span>
+            <span class="text-[12.5px] font-semibold text-sky-900">基础属性</span>
+            <span class="text-[11.5px] font-mono font-normal text-slate-700">{{ draftComponent.id }}</span>
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">图元名称</label>
+            <label class="text-[12px] text-slate-800 font-medium">图元名称</label>
             <input
               v-model="draftComponent.name"
               type="text"
-              class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1.5 text-xs text-black focus:outline-hidden focus:border-sky-700 font-bold"
+              class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1.5 text-[12px] text-slate-950 focus:outline-hidden focus:border-sky-700 font-normal"
             />
           </div>
 
           <!-- 坐标与尺寸 -->
           <div class="grid grid-cols-2 gap-2 pt-1 border-t border-[#cfc5b0]">
             <div class="space-y-1">
-              <span class="text-xs text-black font-extrabold">位置 (X, Y)</span>
+              <span class="text-[12px] text-slate-800 font-medium">位置 (X, Y)</span>
               <div class="flex items-center gap-1.5">
                 <input
                   v-model.number="draftComponent.x"
                   type="number"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1.5 text-xs text-black font-mono font-bold"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1.5 text-[12px] text-slate-950 font-mono font-normal tabular-nums"
                 />
                 <input
                   v-model.number="draftComponent.y"
                   type="number"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1.5 text-xs text-black font-mono font-bold"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1.5 text-[12px] text-slate-950 font-mono font-normal tabular-nums"
                 />
               </div>
             </div>
             <div class="space-y-1">
-              <span class="text-xs text-black font-extrabold">尺寸 (宽 × 高)</span>
+              <span class="text-[12px] text-slate-800 font-medium">尺寸 (宽 × 高)</span>
               <div class="flex items-center gap-1.5">
                 <input
                   v-model.number="draftComponent.width"
                   type="number"
                   min="4"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1.5 text-xs text-black font-mono font-bold"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1.5 text-[12px] text-slate-950 font-mono font-normal tabular-nums"
                 />
                 <input
                   v-model.number="draftComponent.height"
                   type="number"
                   min="4"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1.5 text-xs text-black font-mono font-bold"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1.5 text-[12px] text-slate-950 font-mono font-normal tabular-nums"
                 />
               </div>
             </div>
           </div>
 
           <!-- 旋转角度与不透明度 -->
-          <div class="grid grid-cols-2 gap-2 pt-1 text-xs">
+          <div class="grid grid-cols-2 gap-2 pt-1 text-[12px]">
             <div class="flex items-center justify-between gap-1.5">
-              <span class="text-black font-extrabold shrink-0">旋转角度</span>
+              <span class="text-slate-800 font-medium shrink-0">旋转角度</span>
               <select
                 v-model.number="draftComponent.rotation"
-                class="bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold w-full"
+                class="bg-white border border-[#b8ad96] rounded px-2 py-1 text-[12px] text-slate-950 font-mono font-normal w-full"
               >
                 <option :value="0">0°</option>
                 <option :value="90">90°</option>
@@ -971,7 +1009,7 @@ const textLabelContent = computed({
               </select>
             </div>
             <div class="flex items-center justify-between gap-1.5">
-              <span class="text-black font-extrabold shrink-0">不透明度</span>
+              <span class="text-slate-800 font-medium shrink-0">不透明度</span>
               <div class="flex items-center gap-1 w-full">
                 <input
                   v-model.number="componentOpacity"
@@ -979,9 +1017,9 @@ const textLabelContent = computed({
                   step="0.05"
                   min="0"
                   max="1"
-                  class="bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold w-full"
+                  class="bg-white border border-[#b8ad96] rounded px-2 py-1 text-[12px] text-slate-950 font-mono font-normal w-full tabular-nums"
                 />
-                <span class="text-[10px] text-[#5c5446] font-mono shrink-0">{{ Math.round(componentOpacity * 100) }}%</span>
+                <span class="text-[11.5px] text-slate-700 font-mono shrink-0">{{ Math.round(componentOpacity * 100) }}%</span>
               </div>
             </div>
           </div>
@@ -993,8 +1031,8 @@ const textLabelContent = computed({
           class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2 shadow-2xs"
         >
           <div class="pb-1.5 border-b border-[#cfc5b0] flex items-center justify-between">
-            <span class="text-sky-800 font-extrabold text-xs">状态测试</span>
-            <span class="text-[11px] text-[#5c5446] font-mono">共 {{ availableStates.length }} 个状态</span>
+            <span class="text-sky-900 font-semibold text-[12.5px]">状态测试</span>
+            <span class="text-[11.5px] text-slate-700 font-mono">共 {{ availableStates.length }} 个状态</span>
           </div>
 
           <div class="grid gap-1.5" :class="availableStates.length > 3 ? 'grid-cols-4' : 'grid-cols-3'">
@@ -1003,7 +1041,7 @@ const textLabelContent = computed({
               :key="st.id"
               type="button"
               @click="applyComponentState(st)"
-              class="py-1.5 px-2 rounded font-mono font-extrabold transition-all cursor-pointer border text-center text-xs select-none"
+              class="py-1.5 px-2 rounded font-mono font-medium transition-all cursor-pointer border text-center text-[12px] select-none"
               :class="getStateButtonClass(st)"
             >
               {{ st.matchValue ?? st.id }}
@@ -1014,12 +1052,12 @@ const textLabelContent = computed({
         <!-- 0. SCADA 工业多测点今日曲线 / 实时柱状图 -->
         <div v-if="isRealtimeChart" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <TrendingUp v-if="draftComponent.type === 'chart-realtime-curve'" class="w-4 h-4 text-sky-800 stroke-[2.2]" />
-              <BarChart3 v-else class="w-4 h-4 text-sky-800 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <TrendingUp v-if="draftComponent.type === 'chart-realtime-curve'" class="w-4 h-4 text-sky-800 stroke-[2]" />
+              <BarChart3 v-else class="w-4 h-4 text-sky-800 stroke-[2]" />
               <span>{{ draftComponent.type === 'chart-realtime-curve' ? '今日曲线配置' : '实时柱状图配置' }}</span>
             </div>
-            <span class="text-[11px] font-mono text-sky-900 font-bold bg-[#e5decb] px-2 py-0.5 rounded border border-[#b8ad96]">
+            <span class="text-[11.5px] font-mono text-sky-900 font-medium bg-[#e5decb] px-2 py-0.5 rounded border border-[#b8ad96]">
               已关联 {{ draftComponent.customProps?.points?.length || 0 }} 个测点
             </span>
           </div>
@@ -1028,11 +1066,11 @@ const textLabelContent = computed({
           <div v-if="draftComponent.type === 'chart-realtime-curve'" class="space-y-2 pt-1 border-t border-[#cfc5b0]">
             <div class="grid grid-cols-2 gap-2">
               <div class="space-y-1">
-                <label class="text-xs text-black font-extrabold">历史采样步长</label>
+                <label class="text-[12px] text-slate-800 font-medium">历史采样步长</label>
                 <select
                   :value="draftComponent.customProps.timePace || 300"
                   @change="draftComponent.customProps.timePace = Number(($event.target as HTMLSelectElement).value); commitChartDraftSilently();"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-bold cursor-pointer"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-[12px] text-slate-950 font-normal cursor-pointer"
                 >
                   <option :value="60">1 分钟 (高密全天)</option>
                   <option :value="300">5 分钟 (标准)</option>
@@ -1042,7 +1080,7 @@ const textLabelContent = computed({
               </div>
 
               <div class="space-y-1">
-                <label class="text-xs text-black font-extrabold">坐标轴数字字号 (px)</label>
+                <label class="text-[12px] text-slate-800 font-medium">坐标轴数字字号 (px)</label>
                 <input
                   v-model.number="draftComponent.customProps.axisFontSize"
                   @change="commitChartDraftSilently"
@@ -1050,16 +1088,16 @@ const textLabelContent = computed({
                   min="9"
                   max="24"
                   placeholder="默认 12"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-mono font-normal"
                 />
               </div>
             </div>
 
-            <div class="px-2 py-1 bg-white/80 border border-[#cfc5b0] rounded text-[11px] font-medium text-[#5c5446]">
-              展示范围：今日 00:00 ~ 24:00（运行态固定每 1 分钟自动刷新一次历史库）
+            <div class="px-2 py-1 bg-white/85 border border-[#cfc5b0] rounded text-[11.5px] font-normal text-slate-700">
+              展示范围：今日 00:00 ~ 24:00（运行态每 1 分钟自动刷新历史库）
             </div>
 
-            <div class="flex items-center justify-between text-xs font-bold text-black pt-1">
+            <div class="flex items-center justify-between text-[12px] font-medium text-slate-900 pt-1">
               <label class="flex items-center gap-1.5 cursor-pointer">
                 <input type="checkbox" v-model="draftComponent.customProps.smooth" @change="commitChartDraftSilently" class="rounded text-sky-700" />
                 <span>曲线平滑拟合</span>
@@ -1079,20 +1117,20 @@ const textLabelContent = computed({
           <div v-else class="space-y-2.5 pt-1 border-t border-[#cfc5b0]">
             <div class="grid grid-cols-2 gap-2">
               <div class="space-y-1">
-                <label class="text-xs text-black font-extrabold">柱体宽度 (px)</label>
+                <label class="text-[12px] text-slate-800 font-medium">柱体宽度 (px)</label>
                 <input
                   v-model.number="draftComponent.customProps.barWidth"
                   type="number"
                   min="8"
                   max="80"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-mono font-normal"
                 />
               </div>
 
               <div class="space-y-1">
-                <label class="text-xs text-black font-extrabold">数值标签</label>
+                <label class="text-[12px] text-slate-800 font-medium">数值标签</label>
                 <div class="h-7 flex items-center">
-                  <label class="flex items-center gap-2 cursor-pointer text-xs font-bold text-black">
+                  <label class="flex items-center gap-2 cursor-pointer text-[12px] font-medium text-slate-900">
                     <input
                       type="checkbox"
                       v-model="draftComponent.customProps.showValueLabel"
@@ -1107,38 +1145,38 @@ const textLabelContent = computed({
             <!-- 控制柱顶数字大小与横纵轴数字大小 -->
             <div class="grid grid-cols-3 gap-2 pt-1 border-t border-[#cfc5b0]">
               <div class="space-y-1">
-                <label class="text-[11px] text-black font-extrabold truncate" title="柱顶数字字号">柱顶字号</label>
+                <label class="text-[11.5px] text-slate-800 font-medium truncate" title="柱顶数字字号">柱顶字号</label>
                 <input
                   v-model.number="draftComponent.customProps.valueFontSize"
                   type="number"
                   min="8"
                   max="32"
                   placeholder="11"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold text-center"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-[12px] text-slate-950 font-mono font-normal text-center"
                 />
               </div>
 
               <div class="space-y-1">
-                <label class="text-[11px] text-black font-extrabold truncate" title="横轴文字字号">横轴字号</label>
+                <label class="text-[11.5px] text-slate-800 font-medium truncate" title="横轴文字字号">横轴字号</label>
                 <input
                   v-model.number="draftComponent.customProps.xAxisFontSize"
                   type="number"
                   min="8"
                   max="24"
                   placeholder="10"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold text-center"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-[12px] text-slate-950 font-mono font-normal text-center"
                 />
               </div>
 
               <div class="space-y-1">
-                <label class="text-[11px] text-black font-extrabold truncate" title="纵轴刻度字号">纵轴字号</label>
+                <label class="text-[11.5px] text-slate-800 font-medium truncate" title="纵轴刻度字号">纵轴字号</label>
                 <input
                   v-model.number="draftComponent.customProps.yAxisFontSize"
                   type="number"
                   min="8"
                   max="24"
                   placeholder="10"
-                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold text-center"
+                  class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-[12px] text-slate-950 font-mono font-normal text-center"
                 />
               </div>
             </div>
@@ -1146,21 +1184,21 @@ const textLabelContent = computed({
 
           <!-- Y 轴量程范围 -->
           <div class="space-y-1 pt-1 border-t border-[#cfc5b0]">
-            <span class="text-xs text-black font-extrabold">Y轴量程范围 (留空则自动自适应)</span>
+            <span class="text-[12px] text-slate-800 font-medium">Y轴量程范围 (留空则自适应)</span>
             <div class="grid grid-cols-2 gap-2">
               <input
                 v-model="draftComponent.customProps.yAxisMin"
                 @change="commitChartDraftSilently"
                 type="number"
-                placeholder="Y轴最小值 (如 0)"
-                class="bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+                placeholder="最小值 (如 0)"
+                class="bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-mono font-normal"
               />
               <input
                 v-model="draftComponent.customProps.yAxisMax"
                 @change="commitChartDraftSilently"
                 type="number"
-                placeholder="Y轴最大值 (如 100)"
-                class="bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+                placeholder="最大值 (如 100)"
+                class="bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-mono font-normal"
               />
             </div>
           </div>
@@ -1168,23 +1206,23 @@ const textLabelContent = computed({
           <!-- 已关联测点列表 (多测点管理) -->
           <div class="space-y-1.5 pt-2 border-t border-[#cfc5b0]">
             <div class="flex items-center justify-between">
-              <label class="text-xs text-black font-extrabold">已关联测点 ({{ draftComponent.customProps?.points?.length || 0 }})</label>
-              <span class="text-[10px] text-[#5c5446]">支持遥测 YC / 电度 DD</span>
+              <label class="text-[12px] text-slate-800 font-medium">已关联测点 ({{ draftComponent.customProps?.points?.length || 0 }})</label>
+              <span class="text-[11.5px] text-slate-600">支持 YC / DD</span>
             </div>
 
             <div class="max-h-44 overflow-y-auto custom-scrollbar space-y-1.5 pr-0.5">
               <div
                 v-for="(pt, idx) in (draftComponent.customProps?.points || [])"
                 :key="pt.id + '-' + idx"
-                class="p-2 bg-white border border-[#cfc5b0] hover:border-sky-600 rounded flex items-center justify-between gap-2 text-xs transition-colors"
+                class="p-2 bg-white border border-[#cfc5b0] hover:border-sky-600 rounded flex items-center justify-between gap-2 text-[12px] transition-colors"
               >
                 <div class="flex items-center gap-1.5 truncate flex-1 min-w-0">
                   <div class="truncate flex-1 min-w-0">
-                    <div class="text-black font-bold truncate flex items-center gap-1" :title="getScadaPointDisplayName(pt)">
+                    <div class="text-slate-950 font-medium truncate flex items-center gap-1" :title="getScadaPointDisplayName(pt)">
                       <span class="truncate">{{ getScadaPointDisplayName(pt) }}</span>
-                      <span v-if="pt.unit" class="text-[#5c5446] font-mono text-[10px] shrink-0">({{ pt.unit }})</span>
+                      <span v-if="pt.unit" class="text-slate-600 font-mono text-[11px] shrink-0">({{ pt.unit }})</span>
                     </div>
-                    <div v-if="pt.bayName || pt.devName" class="text-[10px] text-[#5c5446] truncate mt-0.5">
+                    <div v-if="pt.bayName || pt.devName" class="text-[11.5px] text-slate-600 truncate mt-0.5">
                       {{ pt.bayName || '' }} {{ pt.devName ? '· ' + pt.devName : '' }}
                     </div>
                   </div>
@@ -1203,7 +1241,7 @@ const textLabelContent = computed({
                   <button
                     type="button"
                     @click="handleOpenEditChartPoint(pt, idx)"
-                    class="px-2 py-1 bg-[#dfd6bf] hover:bg-[#d4caaf] border border-[#b8ad96] rounded text-[11px] font-bold text-black flex items-center gap-1 cursor-pointer transition-colors"
+                    class="px-2 py-1 bg-[#dfd6bf] hover:bg-[#d4caaf] border border-[#b8ad96] rounded text-[11.5px] font-medium text-slate-900 flex items-center gap-1 cursor-pointer transition-colors"
                     title="修改测点数据关联"
                   >
                     <Database class="w-3 h-3 text-sky-800" />
@@ -1223,7 +1261,7 @@ const textLabelContent = computed({
 
               <div 
                 v-if="!draftComponent.customProps?.points || draftComponent.customProps.points.length === 0"
-                class="text-center py-4 text-[#5c5446] text-xs italic bg-white border border-dashed border-[#b8ad96] rounded"
+                class="text-center py-4 text-slate-600 text-[12px] bg-white border border-dashed border-[#b8ad96] rounded"
               >
                 尚未关联测点，请点击下方按钮关联测点
               </div>
@@ -1235,9 +1273,9 @@ const textLabelContent = computed({
             <button
               type="button"
               @click="handleOpenAddChartPoint"
-              class="w-full py-1.5 bg-[#dfd6bf] hover:bg-[#d4caaf] border border-dashed border-[#b8ad96] rounded text-black text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-xs"
+              class="w-full py-1.5 bg-[#dfd6bf] hover:bg-[#d4caaf] border border-dashed border-[#b8ad96] rounded text-slate-950 text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-xs"
             >
-              <Plus class="w-4 h-4 stroke-[2.5]" />
+              <Plus class="w-4 h-4 stroke-[2]" />
               <span>添加关联测点 (从厂站装置点表选择)</span>
             </button>
           </div>
@@ -1246,11 +1284,11 @@ const textLabelContent = computed({
         <!-- 0.5 测点数据表格配置 (遥测电度表格 / 遥信光子牌表格) -->
         <div v-else-if="isDataTable" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <Table2 class="w-4 h-4 text-sky-800 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <Table2 class="w-4 h-4 text-sky-800 stroke-[2]" />
               <span>{{ isYxBoard ? '遥信光子牌表格配置' : '遥测电度表格配置' }}</span>
             </div>
-            <span class="text-[11px] font-mono text-sky-900 font-bold bg-[#e5decb] px-2 py-0.5 rounded border border-[#b8ad96]">
+            <span class="text-[11.5px] font-mono text-sky-900 font-medium bg-[#e5decb] px-2 py-0.5 rounded border border-[#b8ad96]">
               已关联 {{ tableBoundCount }} 点
             </span>
           </div>
@@ -1258,14 +1296,14 @@ const textLabelContent = computed({
           <button
             type="button"
             @click="showTableModal = true"
-            class="w-full py-2 bg-sky-700 hover:bg-sky-800 border border-sky-900 rounded text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
+            class="w-full py-2 bg-sky-700 hover:bg-sky-800 border border-sky-900 rounded text-white text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
           >
             <Database class="w-3.5 h-3.5" />
             <span>{{ isYxBoard ? '编辑光子牌内容与关联遥信' : '编辑表格内容与批量关联测点' }}</span>
           </button>
 
           <div class="p-2 bg-white rounded border border-[#b8ad96] flex items-center justify-between">
-            <span class="text-xs text-black font-extrabold">显示表头行</span>
+            <span class="text-[12px] text-slate-800 font-medium">显示表头行</span>
             <label class="relative inline-flex items-center cursor-pointer">
               <input
                 type="checkbox"
@@ -1279,30 +1317,30 @@ const textLabelContent = computed({
 
           <div class="grid grid-cols-2 gap-2">
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">字号 (px)</label>
+              <label class="text-[12px] text-slate-800 font-medium">字号 (px)</label>
               <input
                 v-model.number="draftComponent.style.fontSize"
                 type="number"
                 min="10"
                 max="64"
-                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-mono font-normal"
               />
             </div>
             <div v-if="isYxBoard" class="space-y-1">
-              <label class="text-xs text-black font-extrabold">光子牌内间距 (px)</label>
+              <label class="text-[12px] text-slate-800 font-medium">光子牌内间距 (px)</label>
               <input
                 v-model.number="yxTileGap"
                 type="number"
                 min="0"
                 max="32"
-                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-mono font-normal"
               />
             </div>
             <div v-else class="space-y-1">
-              <label class="text-xs text-black font-extrabold">小数位数</label>
+              <label class="text-[12px] text-slate-800 font-medium">小数位数</label>
               <select
                 v-model.number="draftComponent.style.decimals"
-                class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-bold cursor-pointer"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-[12px] text-slate-950 font-normal cursor-pointer"
               >
                 <option :value="0">0 位整数</option>
                 <option :value="1">1 位小数</option>
@@ -1315,10 +1353,10 @@ const textLabelContent = computed({
 
           <!-- 遥信光子牌分合颜色设置 -->
           <div v-if="isYxBoard" class="space-y-2 pt-1.5 border-t border-[#cfc5b0]">
-            <div class="text-xs text-black font-extrabold">分合状态颜色设置</div>
+            <div class="text-[12px] text-slate-800 font-medium">分合状态颜色设置</div>
             <div class="grid grid-cols-2 gap-2">
               <div class="space-y-1">
-                <label class="text-[11px] text-black font-extrabold">合位底色 (1)</label>
+                <label class="text-[11.5px] text-slate-700 font-medium">合位底色 (1)</label>
                 <input
                   type="color"
                   :value="draftComponent.customProps.yxOnColor || '#dc2626'"
@@ -1327,7 +1365,7 @@ const textLabelContent = computed({
                 />
               </div>
               <div class="space-y-1">
-                <label class="text-[11px] text-black font-extrabold">合位文字色</label>
+                <label class="text-[11.5px] text-slate-700 font-medium">合位文字色</label>
                 <input
                   type="color"
                   :value="draftComponent.customProps.yxOnTextColor || '#ffffff'"
@@ -1336,7 +1374,7 @@ const textLabelContent = computed({
                 />
               </div>
               <div class="space-y-1">
-                <label class="text-[11px] text-black font-extrabold">分位底色 (0)</label>
+                <label class="text-[11.5px] text-slate-700 font-medium">分位底色 (0)</label>
                 <input
                   type="color"
                   :value="draftComponent.customProps.yxOffColor || '#15803d'"
@@ -1345,7 +1383,7 @@ const textLabelContent = computed({
                 />
               </div>
               <div class="space-y-1">
-                <label class="text-[11px] text-black font-extrabold">分位文字色</label>
+                <label class="text-[11.5px] text-slate-700 font-medium">分位文字色</label>
                 <input
                   type="color"
                   :value="draftComponent.customProps.yxOffTextColor || '#ffffff'"
@@ -1358,7 +1396,7 @@ const textLabelContent = computed({
 
           <div class="grid grid-cols-3 gap-1.5 pt-1 border-t border-[#cfc5b0]">
             <div class="space-y-1">
-              <label class="text-[11px] text-black font-extrabold">底色</label>
+              <label class="text-[11.5px] text-slate-700 font-medium">底色</label>
               <input
                 type="color"
                 :value="draftComponent.style.fill || '#000000'"
@@ -1367,7 +1405,7 @@ const textLabelContent = computed({
               />
             </div>
             <div class="space-y-1">
-              <label class="text-[11px] text-black font-extrabold">网格线</label>
+              <label class="text-[11.5px] text-slate-700 font-medium">网格线</label>
               <input
                 type="color"
                 :value="draftComponent.style.stroke || '#000000'"
@@ -1376,7 +1414,7 @@ const textLabelContent = computed({
               />
             </div>
             <div class="space-y-1">
-              <label class="text-[11px] text-black font-extrabold">文字色</label>
+              <label class="text-[11.5px] text-slate-700 font-medium">文字色</label>
               <input
                 type="color"
                 :value="draftComponent.style.textColor || '#ffffff'"
@@ -1390,17 +1428,17 @@ const textLabelContent = computed({
         <!-- 1. 高压断路器 / 开关 -->
         <div v-else-if="isBreakerOrSwitch" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <Zap class="w-4 h-4 text-amber-600 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <Zap class="w-4 h-4 text-amber-600 stroke-[2]" />
               <span>开关电气属性</span>
             </div>
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">电压等级</label>
+            <label class="text-[12px] text-slate-800 font-medium">电压等级</label>
             <select
               v-model="draftComponent.customProps.voltageLevel"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-bold cursor-pointer"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-normal cursor-pointer"
             >
               <option value="10kV">10kV</option>
               <option value="35kV">35kV</option>
@@ -1411,7 +1449,7 @@ const textLabelContent = computed({
           </div>
 
           <div class="p-2 bg-white rounded border border-[#b8ad96] flex items-center justify-between">
-            <span class="text-xs text-black font-extrabold">防误闭锁</span>
+            <span class="text-[12px] text-slate-800 font-medium">防误闭锁</span>
             <label class="relative inline-flex items-center cursor-pointer">
               <input 
                 type="checkbox" 
@@ -1424,12 +1462,12 @@ const textLabelContent = computed({
 
           <!-- 动作仿真测试 (0分/1合/2异常) -->
           <div class="space-y-1.5 pt-1 border-t border-[#cfc5b0]">
-            <label class="text-xs text-black font-extrabold">仿真状态</label>
+            <label class="text-[12px] text-slate-800 font-medium">仿真状态</label>
             <div class="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 @click="setBreakerSimulationState(0)"
-                class="py-1.5 rounded font-extrabold transition-colors cursor-pointer border text-center text-xs"
+                class="py-1.5 rounded font-medium transition-colors cursor-pointer border text-center text-[12px]"
                 :class="draftComponent.customProps?.state === 0 
                   ? 'bg-emerald-700 text-white border-emerald-900 shadow-sm' 
                   : 'bg-[#dfd6bf] text-emerald-900 border-[#b8ad96] hover:bg-emerald-100'"
@@ -1439,7 +1477,7 @@ const textLabelContent = computed({
               <button
                 type="button"
                 @click="setBreakerSimulationState(1)"
-                class="py-1.5 rounded font-extrabold transition-colors cursor-pointer border text-center text-xs"
+                class="py-1.5 rounded font-medium transition-colors cursor-pointer border text-center text-[12px]"
                 :class="draftComponent.customProps?.state === 1 
                   ? 'bg-rose-700 text-white border-rose-900 shadow-sm' 
                   : 'bg-[#dfd6bf] text-rose-900 border-[#b8ad96] hover:bg-rose-100'"
@@ -1449,7 +1487,7 @@ const textLabelContent = computed({
               <button
                 type="button"
                 @click="setBreakerSimulationState(2)"
-                class="py-1.5 rounded font-extrabold transition-colors cursor-pointer border text-center text-xs"
+                class="py-1.5 rounded font-medium transition-colors cursor-pointer border text-center text-[12px]"
                 :class="draftComponent.customProps?.state === 2 
                   ? 'bg-amber-600 text-white border-amber-800 shadow-sm' 
                   : 'bg-[#dfd6bf] text-amber-900 border-[#b8ad96] hover:bg-amber-100'"
@@ -1463,15 +1501,15 @@ const textLabelContent = computed({
         <!-- 2. 遥测数字牌 (严格修改字体颜色，绝不改变背景底色) -->
         <div v-else-if="isTelemetry" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <Activity class="w-4 h-4 text-sky-800 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <Activity class="w-4 h-4 text-sky-800 stroke-[2]" />
               <span>遥测属性</span>
             </div>
           </div>
 
           <div class="grid grid-cols-2 gap-2">
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">字体颜色</label>
+              <label class="text-[12px] text-slate-800 font-medium">字体颜色</label>
               <div class="flex items-center gap-1.5 bg-white border border-[#b8ad96] rounded px-2 py-1">
                 <input
                   type="color"
@@ -1483,29 +1521,29 @@ const textLabelContent = computed({
                   type="text"
                   :value="telemetryTextColor"
                   @input="handleTelemetryTextColorChange(($event.target as HTMLInputElement).value)"
-                  class="w-full bg-transparent text-xs text-black font-mono font-bold focus:outline-hidden"
+                  class="w-full bg-transparent text-[12px] text-slate-950 font-mono font-normal focus:outline-hidden"
                 />
               </div>
             </div>
 
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">字号 (px)</label>
+              <label class="text-[12px] text-slate-800 font-medium">字号 (px)</label>
               <input
                 v-model.number="draftComponent.style.fontSize"
                 type="number"
                 min="6"
                 max="300"
-                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-mono font-normal"
               />
             </div>
           </div>
 
           <div class="grid grid-cols-2 gap-2">
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">小数保留位数</label>
+              <label class="text-[12px] text-slate-800 font-medium">小数保留位数</label>
               <select
                 v-model.number="telemetryDecimals"
-                class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-xs text-black font-mono font-bold cursor-pointer"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2 py-1 text-[12px] text-slate-950 font-mono font-normal cursor-pointer"
               >
                 <option :value="0">0位 (整数)</option>
                 <option :value="1">1位小数</option>
@@ -1516,9 +1554,9 @@ const textLabelContent = computed({
             </div>
 
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">剔除无效零</label>
+              <label class="text-[12px] text-slate-800 font-medium">剔除无效零</label>
               <div class="h-7 flex items-center">
-                <label class="flex items-center gap-2 cursor-pointer text-xs font-bold text-black">
+                <label class="flex items-center gap-2 cursor-pointer text-[12px] font-normal text-slate-900">
                   <input
                     type="checkbox"
                     v-model="telemetryTrimZeros"
@@ -1534,27 +1572,27 @@ const textLabelContent = computed({
         <!-- 3. 主变压器 -->
         <div v-else-if="isTransformer" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <Zap class="w-4 h-4 text-sky-800 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <Zap class="w-4 h-4 text-sky-800 stroke-[2]" />
               <span>变压器参数</span>
             </div>
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">额定容量 (MVA)</label>
+            <label class="text-[12px] text-slate-800 font-medium">额定容量 (MVA)</label>
             <input
               v-model="draftComponent.customProps.ratedCapacity"
               type="text"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-mono font-bold"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-mono font-normal"
               placeholder="例如: 50MVA"
             />
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">接线型式</label>
+            <label class="text-[12px] text-slate-800 font-medium">接线型式</label>
             <select
               v-model="draftComponent.customProps.windingType"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-mono font-bold cursor-pointer"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-mono font-normal cursor-pointer"
             >
               <option value="Y/△-11">Y/△-11</option>
               <option value="Yn/△-11">Yn/△-11</option>
@@ -1564,13 +1602,13 @@ const textLabelContent = computed({
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">分接头档位 (Tap)</label>
+            <label class="text-[12px] text-slate-800 font-medium">分接头档位 (Tap)</label>
             <input
               v-model.number="draftComponent.customProps.currentTap"
               type="number"
               min="1"
               max="27"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-mono font-bold"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-mono font-normal"
             />
           </div>
         </div>
@@ -1578,26 +1616,26 @@ const textLabelContent = computed({
         <!-- 4. 母线 / 走线 -->
         <div v-else-if="isLineOrBusbar" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <Workflow class="w-4 h-4 text-sky-800 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <Workflow class="w-4 h-4 text-sky-800 stroke-[2]" />
               <span>母线与走线</span>
             </div>
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">母线段编号</label>
+            <label class="text-[12px] text-slate-800 font-medium">母线段编号</label>
             <input
               v-model="draftComponent.customProps.busbarCode"
               type="text"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-bold"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-normal"
             />
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">转角正交模式</label>
+            <label class="text-[12px] text-slate-800 font-medium">转角正交模式</label>
             <select
               v-model="draftComponent.customProps.cornerMode"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-bold cursor-pointer"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-normal cursor-pointer"
             >
               <option value="direct">自由折线</option>
               <option value="ortho-h">水平优先</option>
@@ -1607,7 +1645,7 @@ const textLabelContent = computed({
 
           <div class="p-2 bg-white rounded border border-[#b8ad96] space-y-2">
             <div class="flex items-center justify-between">
-              <span class="text-xs text-black font-extrabold">潮流动画</span>
+              <span class="text-[12px] text-slate-800 font-medium">潮流动画</span>
               <label class="relative inline-flex items-center cursor-pointer">
                 <input 
                   type="checkbox" 
@@ -1618,13 +1656,13 @@ const textLabelContent = computed({
               </label>
             </div>
             <div v-if="draftComponent.customProps.flowAnimation" class="flex items-center justify-between pt-1 border-t border-[#cfc5b0]">
-              <span class="text-xs text-black font-extrabold">流向</span>
+              <span class="text-[12px] text-slate-800 font-medium">流向</span>
               <div class="flex items-center gap-3">
-                <label class="flex items-center gap-1 text-xs text-black font-bold cursor-pointer">
+                <label class="flex items-center gap-1 text-[12px] text-slate-900 font-normal cursor-pointer">
                   <input type="radio" value="forward" v-model="draftComponent.customProps.flowDirection" />
                   <span>正向</span>
                 </label>
-                <label class="flex items-center gap-1 text-xs text-black font-bold cursor-pointer">
+                <label class="flex items-center gap-1 text-[12px] text-slate-900 font-normal cursor-pointer">
                   <input type="radio" value="reverse" v-model="draftComponent.customProps.flowDirection" />
                   <span>反向</span>
                 </label>
@@ -1636,36 +1674,36 @@ const textLabelContent = computed({
         <!-- 5. 交互按钮 -->
         <div v-else-if="isControlButton" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <Square class="w-4 h-4 text-purple-700 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <Square class="w-4 h-4 text-purple-700 stroke-[2]" />
               <span>按钮属性</span>
             </div>
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">按钮文字</label>
+            <label class="text-[12px] text-slate-800 font-medium">按钮文字</label>
             <input
               v-model="controlButtonLabel"
               type="text"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-bold"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-normal"
               placeholder="例如: 调阅一次接线图"
             />
           </div>
 
-          <!-- 跳转目标画面下拉选择 -->
+          <!-- 跳转目标画面下拉选择 (仅记录画面名称) -->
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">跳转目标画面</label>
+            <label class="text-[12px] text-slate-800 font-medium">跳转目标画面</label>
             <select
-              v-model="targetScreenId"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-bold cursor-pointer"
+              v-model="targetScreenName"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-normal cursor-pointer"
             >
               <option value="">-- 请选择跳转画面 --</option>
               <option
                 v-for="s in screens"
                 :key="s.id"
-                :value="s.id"
+                :value="s.name"
               >
-                {{ s.title || s.name || s.id }}
+                {{ s.name }}
               </option>
             </select>
           </div>
@@ -1674,24 +1712,24 @@ const textLabelContent = computed({
         <!-- 6. 文本标牌 -->
         <div v-else-if="isTextLabel" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <Type class="w-4 h-4 text-emerald-700 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <Type class="w-4 h-4 text-emerald-700 stroke-[2]" />
               <span>标牌文本</span>
             </div>
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">标牌显示内容</label>
+            <label class="text-[12px] text-slate-800 font-medium">标牌显示内容</label>
             <textarea
               v-model="textLabelContent"
               rows="3"
-              class="w-full bg-white border border-[#b8ad96] rounded p-2 text-xs text-black font-mono font-bold leading-relaxed resize-y"
+              class="w-full bg-white border border-[#b8ad96] rounded p-2 text-[12px] text-slate-950 font-mono font-normal leading-relaxed resize-y"
             ></textarea>
           </div>
 
           <div class="grid grid-cols-2 gap-2">
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">文字颜色</label>
+              <label class="text-[12px] text-slate-800 font-medium">文字颜色</label>
               <div class="flex items-center gap-1.5 bg-white border border-[#b8ad96] rounded px-2 py-1">
                 <input
                   type="color"
@@ -1703,29 +1741,29 @@ const textLabelContent = computed({
                   type="text"
                   :value="draftComponent.style.textColor || draftComponent.style.color || '#000000'"
                   @input="draftComponent.style.textColor = ($event.target as HTMLInputElement).value; draftComponent.style.color = ($event.target as HTMLInputElement).value;"
-                  class="w-full bg-transparent text-xs text-black font-mono font-bold focus:outline-hidden"
+                  class="w-full bg-transparent text-[12px] text-slate-950 font-mono font-normal focus:outline-hidden"
                 />
               </div>
             </div>
 
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">字号 (px)</label>
+              <label class="text-[12px] text-slate-800 font-medium">字号 (px)</label>
               <input
                 v-model.number="draftComponent.style.fontSize"
                 type="number"
                 min="8"
                 max="120"
-                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-mono font-bold"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-mono font-normal"
               />
             </div>
           </div>
 
           <div class="grid grid-cols-2 gap-2">
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">对齐方式</label>
+              <label class="text-[12px] text-slate-800 font-medium">对齐方式</label>
               <select
                 v-model="draftComponent.style.textAlign"
-                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-bold cursor-pointer"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-normal cursor-pointer"
               >
                 <option value="left">左对齐</option>
                 <option value="center">居中对齐</option>
@@ -1734,10 +1772,10 @@ const textLabelContent = computed({
             </div>
 
             <div class="space-y-1">
-              <label class="text-xs text-black font-extrabold">字体粗细</label>
+              <label class="text-[12px] text-slate-800 font-medium">字体粗细</label>
               <select
                 v-model="draftComponent.style.fontWeight"
-                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-bold cursor-pointer"
+                class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-normal cursor-pointer"
               >
                 <option value="normal">常规</option>
                 <option value="bold">加粗</option>
@@ -1746,10 +1784,10 @@ const textLabelContent = computed({
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">字体系列</label>
+            <label class="text-[12px] text-slate-800 font-medium">字体系列</label>
             <select
               v-model="draftComponent.style.fontFamily"
-              class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-xs text-black font-bold cursor-pointer font-mono"
+              class="w-full bg-white border border-[#b8ad96] rounded px-2.5 py-1 text-[12px] text-slate-950 font-normal cursor-pointer font-mono"
             >
               <option value="var(--scada-font-family)">系统标准 (WenQuanYi / SimSun / Sans)</option>
               <option value="'JetBrains Mono', monospace">等宽工控 (JetBrains Mono)</option>
@@ -1763,72 +1801,72 @@ const textLabelContent = computed({
         <!-- 7. 基础几何图元 -->
         <div v-else-if="isBasicGeometry" class="p-3 bg-[#f2eee3] border border-[#cfc5b0] rounded-md space-y-2.5 shadow-2xs">
           <div class="flex items-center justify-between pb-1.5 border-b border-[#cfc5b0]">
-            <div class="flex items-center gap-1.5 text-sky-800 font-extrabold text-xs">
-              <Square class="w-4 h-4 text-sky-800 stroke-[2.2]" />
+            <div class="flex items-center gap-1.5 text-sky-900 font-semibold text-[12.5px]">
+              <Square class="w-4 h-4 text-sky-800 stroke-[2]" />
               <span>几何外形</span>
             </div>
           </div>
 
           <div class="space-y-1" v-if="draftComponent.type.includes('rect')">
-            <label class="text-xs text-black font-extrabold">圆角半径 (px)</label>
+            <label class="text-[12px] text-slate-800 font-medium">圆角半径 (px)</label>
             <input
               v-model.number="draftComponent.style.borderRadius"
               type="number"
               min="0"
               max="100"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-mono font-bold"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-mono font-normal"
             />
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs text-black font-extrabold">填充不透明度 (0 ~ 1.0)</label>
+            <label class="text-[12px] text-slate-800 font-medium">填充不透明度 (0 ~ 1.0)</label>
             <input
               v-model.number="draftComponent.style.fillOpacity"
               type="number"
               step="0.05"
               min="0"
               max="1"
-              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-xs text-black font-mono font-bold"
+              class="w-full bg-white border border-[#b8ad96] rounded px-3 py-1.5 text-[12px] text-slate-950 font-mono font-normal"
             />
           </div>
         </div>
       </template>
 
       <!-- 空白未选提示 -->
-      <div v-else class="text-center py-16 text-[#5c5446] space-y-2">
+      <div v-else class="text-center py-16 text-slate-600 space-y-2">
         <Settings2 class="w-8 h-8 mx-auto opacity-35" />
-        <p class="text-xs font-bold text-black">请右击图元选择【查看属性面板】</p>
+        <p class="text-[12px] font-medium text-slate-800">请右击图元选择【查看属性面板】</p>
       </div>
     </div>
 
     <!-- 3. 事务控制底栏 -->
     <div 
       v-if="draftComponent"
-      class="h-14 px-3 bg-[#e5decb] border-t border-[#cfc5b0] flex items-center justify-between shrink-0 absolute bottom-0 left-0 right-0 z-40 text-black"
+      class="h-14 px-3 bg-[#e5decb] border-t border-[#cfc5b0] flex items-center justify-between shrink-0 absolute bottom-0 left-0 right-0 z-40 text-slate-950"
     >
       <button
         @click="handleCancel"
         :disabled="!isDirty"
-        class="px-3 py-1.5 rounded text-xs font-extrabold border transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-[#dfd6bf] hover:bg-[#d4caaf] text-black border-[#b8ad96]"
+        class="px-3 py-1.5 rounded text-[12px] font-medium border transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-[#dfd6bf] hover:bg-[#d4caaf] text-slate-900 border-[#b8ad96]"
       >
-        <RotateCcw class="w-3.5 h-3.5 stroke-[2.2]" />
+        <RotateCcw class="w-3.5 h-3.5 stroke-[2]" />
         <span>取消</span>
       </button>
 
       <div class="flex items-center gap-2">
-        <span v-if="showSaveToast" class="text-xs text-emerald-800 font-extrabold flex items-center gap-1">
-          <Check class="w-4 h-4 stroke-[2.5]" />
+        <span v-if="showSaveToast" class="text-[12px] text-emerald-800 font-semibold flex items-center gap-1">
+          <Check class="w-4 h-4 stroke-[2.2]" />
           <span>已保存</span>
         </span>
 
         <button
           @click="handleApply"
           :disabled="!isDirty"
-          class="px-4 py-1.5 rounded text-xs font-extrabold transition-all flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-sky-700 hover:bg-sky-800 text-white border border-sky-950"
+          class="px-4 py-1.5 rounded text-[12px] font-semibold transition-all flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-sky-700 hover:bg-sky-800 text-white border border-sky-950"
         >
-          <Save class="w-4 h-4 stroke-[2.2]" />
+          <Save class="w-4 h-4 stroke-[2]" />
           <span>保存修改</span>
-          <span class="text-[11px] font-mono opacity-85">(Ctrl+S)</span>
+          <span class="text-[11px] font-mono font-normal opacity-90">(Ctrl+S)</span>
         </button>
       </div>
     </div>
@@ -1854,6 +1892,15 @@ const textLabelContent = computed({
       :initial-show-header="isYxBoard ? draftComponent.customProps?.showHeader === true : draftComponent.customProps?.showHeader !== false"
       :initial-headers="draftComponent.customProps?.colHeaders || []"
       :initial-col-widths="draftComponent.customProps?.colWidths || []"
+      :initial-table-width="Math.round(Number(draftComponent.width) || 520)"
+      :initial-table-height="Math.round(Number(draftComponent.height) || 240)"
+      :initial-row-gap="draftComponent.customProps?.rowGap"
+      :initial-font-size="Math.max(10, Math.min(64, Number(draftComponent.style?.fontSize) || 25))"
+      :initial-decimals="typeof draftComponent.style?.decimals === 'number' ? draftComponent.style.decimals : (typeof draftComponent.customProps?.decimals === 'number' ? draftComponent.customProps.decimals : 2)"
+      :initial-trim-zeros="draftComponent.style?.trimZeros !== undefined ? Boolean(draftComponent.style.trimZeros) : (draftComponent.customProps?.trimZeros !== undefined ? Boolean(draftComponent.customProps.trimZeros) : true)"
+      :initial-bg-color="draftComponent.style?.fill && draftComponent.style.fill !== 'transparent' ? draftComponent.style.fill : '#000000'"
+      :initial-border-color="draftComponent.style?.stroke && draftComponent.style.stroke !== 'transparent' ? draftComponent.style.stroke : '#000000'"
+      :initial-text-color="draftComponent.style?.textColor || '#ffffff'"
       :initial-cells="draftComponent.customProps?.cells || []"
       @close="showTableModal = false"
       @submit="handleTableModalSubmit"

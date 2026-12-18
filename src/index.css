@@ -51,7 +51,7 @@
   }
 
   svg {
-    shape-rendering: geometricPrecision;
+    shape-rendering: auto;
     text-rendering: auto;
   }
 

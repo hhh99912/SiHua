@@ -39,6 +39,16 @@ const breakerState = computed(() => {
     ? '#ffb703' 
     : (isClosed ? colorClosed : colorOpen);
 
+  const svgScale = Math.max(
+    0.3,
+    Math.min(
+      (Number(props.component.width) || 60) / 60,
+      (Number(props.component.height) || 80) / 80
+    )
+  );
+  const rawStrokeW = Number(style.strokeWidth) || 2.5;
+  const scaleRound = (px: number) => Math.round((px / svgScale) * 100) / 100;
+
   return {
     status,
     isClosed,
@@ -46,7 +56,8 @@ const breakerState = computed(() => {
     statusText: resolved.statusText,
     numericValue: resolved.numericValue,
     stroke: style.stroke && style.stroke !== '#00f2ff' ? style.stroke : statusColor,
-    strokeWidth: style.strokeWidth || 2.5,
+    strokeWidth: scaleRound(rawStrokeW),
+    bladeStrokeWidth: scaleRound(rawStrokeW + 1),
     isSolid: customProps?.solidFill || customProps?.displayStyle === 'scada-solid' || style?.fill || customProps?.styleType === 'scada-solid'
   };
 });
@@ -117,7 +128,7 @@ const breakerState = computed(() => {
         x2="30" 
         y2="60" 
         :stroke="breakerState.statusColor" 
-        :stroke-width="breakerState.strokeWidth + 1" 
+        :stroke-width="breakerState.bladeStrokeWidth" 
         stroke-linecap="round"
       />
       <line 
@@ -127,7 +138,7 @@ const breakerState = computed(() => {
         x2="46" 
         y2="28" 
         :stroke="breakerState.statusColor" 
-        :stroke-width="breakerState.strokeWidth + 1" 
+        :stroke-width="breakerState.bladeStrokeWidth" 
         stroke-linecap="round"
       />
 

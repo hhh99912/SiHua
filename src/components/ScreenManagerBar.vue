@@ -236,6 +236,10 @@ const handleConfirmAdd = () => {
     errorMessage.value = '画面名称不能为空';
     return;
   }
+  if (/[\\/:*?"<>|]/.test(trimmed)) {
+    errorMessage.value = '画面名称不能包含 \\ / : * ? " < > | 等非法文件名字符';
+    return;
+  }
   if (isNameTaken(trimmed)) {
     errorMessage.value = `画面「${trimmed}」已存在，画面名称为唯一识别标识，不可重复！`;
     return;
@@ -269,6 +273,10 @@ const handleConfirmRename = () => {
   const trimmed = renameText.value.trim();
   if (!trimmed) {
     errorMessage.value = '画面名称不能为空';
+    return;
+  }
+  if (/[\\/:*?"<>|]/.test(trimmed)) {
+    errorMessage.value = '画面名称不能包含 \\ / : * ? " < > | 等非法文件名字符';
     return;
   }
   if (isNameTaken(trimmed, currentScreen.value.id)) {

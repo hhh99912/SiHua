@@ -1,5 +1,6 @@
 import { CustomSymbolDef } from '../types';
 import { fetchAllCellsFromDisk, saveCellToDisk, deleteCellFromDisk } from './cellFileService';
+import { isElectron } from './platform';
 
 export const STORAGE_KEY = 'ge_scada_custom_cells_v5';
 
@@ -10,7 +11,7 @@ export const STORAGE_KEY = 'ge_scada_custom_cells_v5';
  * 确保图元内部几何原语与外围虚线/实线边框间隙严格为 0，并且清除任何闸符。
  */
 export function normalizeSymbolZeroMargin(symbol: CustomSymbolDef): CustomSymbolDef {
-  if (!symbol) return symbol;
+  if (!symbol || typeof symbol !== 'object') return symbol;
   const cloned: CustomSymbolDef = JSON.parse(JSON.stringify(symbol));
 
   const allChildren: any[] = [];
@@ -35,24 +36,28 @@ export function normalizeSymbolZeroMargin(symbol: CustomSymbolDef): CustomSymbol
   let maxY = -Infinity;
 
   for (const c of allChildren) {
-    const x = typeof c.x === 'number' ? c.x : 0;
-    const y = typeof c.y === 'number' ? c.y : 0;
-    const w = typeof c.width === 'number' ? c.width : 10;
-    const h = typeof c.height === 'number' ? c.height : 10;
+    if (!c || typeof c !== 'object') continue;
+    const x = typeof c.x === 'number' && Number.isFinite(c.x) ? c.x : 0;
+    const y = typeof c.y === 'number' && Number.isFinite(c.y) ? c.y : 0;
+    const w = typeof c.width === 'number' && Number.isFinite(c.width) ? c.width : 10;
+    const h = typeof c.height === 'number' && Number.isFinite(c.height) ? c.height : 10;
     if (x < minX) minX = x;
     if (y < minY) minY = y;
     if (x + w > maxX) maxX = x + w;
     if (y + h > maxY) maxY = y + h;
   }
 
-  if (minX === Infinity || maxX === -Infinity) return cloned;
+  if (minX === Infinity || maxX === -Infinity || !Number.isFinite(minX) || !Number.isFinite(maxX)) return cloned;
 
   const symbolWidth = Math.max(10, Math.round(maxX - minX));
   const symbolHeight = Math.max(10, Math.round(maxY - minY));
 
   const shiftChild = (c: any) => {
-    c.x = Math.round((c.x || 0) - minX);
-    c.y = Math.round((c.y || 0) - minY);
+    if (!c || typeof c !== 'object') return;
+    const cx = typeof c.x === 'number' && Number.isFinite(c.x) ? c.x : 0;
+    const cy = typeof c.y === 'number' && Number.isFinite(c.y) ? c.y : 0;
+    c.x = Math.round(cx - minX);
+    c.y = Math.round(cy - minY);
     // 彻底移除可能残留的闸符特殊字符
     if (c.type === 'draw-text' && c.customProps?.text) {
       c.customProps.text = String(c.customProps.text).replace(/[\u23DA-\u23FF\u2390-\u23CF]/g, '').trim();
@@ -98,7 +103,9 @@ export async function refreshCustomSymbolsFromDisk(): Promise<CustomSymbolDef[]>
   diskFetchPromise = (async () => {
     try {
       const diskCells = await fetchAllCellsFromDisk();
-      const normalized = Array.isArray(diskCells) ? diskCells.map(normalizeSymbolZeroMargin) : [];
+      const normalized = Array.isArray(diskCells)
+        ? diskCells.filter(c => c && typeof c === 'object').map(normalizeSymbolZeroMargin)
+        : [];
       inMemorySymbols = normalized;
       saveLocalCache(normalized);
       if (typeof window !== 'undefined') {
@@ -130,9 +137,12 @@ export async function getCustomSymbolsAsync(): Promise<CustomSymbolDef[]> {
  * 保存到 localStorage 辅助函数
  */
 function saveLocalCache(symbols: CustomSymbolDef[]) {
+  if (isElectron()) return;
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(symbols));
+      const serialized = JSON.stringify(symbols);
+      if (serialized.length > 1536 * 1024) return;
+      localStorage.setItem(STORAGE_KEY, serialized);
     }
   } catch (e) {
     console.error('Failed to save to localStorage:', e);
@@ -147,25 +157,25 @@ export function getCustomSymbols(): CustomSymbolDef[] {
     return inMemorySymbols;
   }
 
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw !== null) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          inMemorySymbols = parsed.map(normalizeSymbolZeroMargin);
-          // 异步触发一次磁盘刷新
-          refreshCustomSymbolsFromDisk().catch(() => {});
-          return inMemorySymbols;
+  if (!isElectron()) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw !== null) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            inMemorySymbols = parsed.filter(c => c && typeof c === 'object').map(normalizeSymbolZeroMargin);
+            // 异步触发一次磁盘刷新
+            refreshCustomSymbolsFromDisk().catch(() => {});
+            return inMemorySymbols;
+          }
         }
       }
+    } catch (e) {
+      console.error('Failed to load custom symbols from localStorage:', e);
     }
-  } catch (e) {
-    console.error('Failed to load custom symbols from localStorage:', e);
   }
 
-  // 若内存与缓存中均无数据，异步触发从服务端 cell/ 目录检索
-  refreshCustomSymbolsFromDisk().catch(() => {});
   return inMemorySymbols ?? [];
 }
 
@@ -349,7 +359,3 @@ export async function importSymbolsFromJSON(file: File): Promise<boolean> {
   }
 }
 
-// 在模块加载时，自动触发一次检索
-if (typeof window !== 'undefined') {
-  refreshCustomSymbolsFromDisk().catch(() => {});
-}

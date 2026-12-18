@@ -9,15 +9,23 @@ import {
   Trash2,
   Table2,
   Eraser,
-  RefreshCw
+  RefreshCw,
+  Columns
 } from 'lucide-vue-next';
 import {
   ScadaFacilityNode,
   ScadaBayNode,
-  ScadaDeviceNode
+  ScadaDeviceNode,
+  ScreenComponent
 } from '../types';
-import { scadaFacilities, findScadaPointDef } from '../utils/scadaClient';
-import { stripChineseTablePrefix, type TableCellConfig } from './widgets/DataTableWidget.vue';
+import {
+  scadaFacilities,
+  findScadaPointDef,
+  rawYcValues,
+  rawDdValues
+} from '../utils/scadaClient';
+import { formatTruncatedNumber } from '../utils/scadaResolver';
+import DataTableWidget, { stripChineseTablePrefix, type TableCellConfig } from './widgets/DataTableWidget.vue';
 
 interface Props {
   visible: boolean;
@@ -27,6 +35,15 @@ interface Props {
   initialShowHeader?: boolean;
   initialHeaders?: string[];
   initialColWidths?: number[];
+  initialTableWidth?: number;
+  initialTableHeight?: number;
+  initialRowGap?: number;
+  initialFontSize?: number;
+  initialDecimals?: number;
+  initialTrimZeros?: boolean;
+  initialBgColor?: string;
+  initialBorderColor?: string;
+  initialTextColor?: string;
   initialCells?: TableCellConfig[][];
 }
 
@@ -38,6 +55,15 @@ const props = withDefaults(defineProps<Props>(), {
   initialShowHeader: true,
   initialHeaders: () => ['测点名称', '实时数值', '单位'],
   initialColWidths: () => [],
+  initialTableWidth: 520,
+  initialTableHeight: 240,
+  initialRowGap: undefined,
+  initialFontSize: 25,
+  initialDecimals: 2,
+  initialTrimZeros: true,
+  initialBgColor: '#000000',
+  initialBorderColor: '#000000',
+  initialTextColor: '#ffffff',
   initialCells: () => []
 });
 
@@ -49,6 +75,8 @@ const emit = defineEmits<{
     showHeader: boolean;
     colHeaders: string[];
     colWidths: number[];
+    rowGap?: number;
+    tableHeight?: number;
     cells: TableCellConfig[][];
   }): void;
 }>();
@@ -107,36 +135,238 @@ const cols = ref(3);
 const showHeader = ref(true);
 const colHeaders = ref<string[]>([]);
 const colWidths = ref<number[]>([]);
+const rowGap = ref<number>(8);
+const rowGapTouched = ref(false);
+const hasCustomRowGap = ref(false);
 const cells = ref<TableCellConfig[][]>([]);
 
 const activeCell = ref<{ r: number; c: number }>({ r: 0, c: 1 });
-const autoFillLeftName = ref(true);
+const autoFillLeftName = ref(false);
 const batchIdOffset = ref<number | ''>('');
+const batchColWidth = ref<number | ''>('');
 
-// 列宽拖拽调整
+const totalTableWidth = computed(() => {
+  return colWidths.value.reduce((sum, w) => sum + (Number.isFinite(Number(w)) ? Math.max(1, Math.round(Number(w))) : 150), 0);
+});
+
+const baseRowLineHeight = computed(() => {
+  const fs = Math.max(10, Math.min(64, Number(props.initialFontSize) || 25));
+  return Math.ceil(fs * 1.2);
+});
+
+const effectivePreviewHeight = computed(() => {
+  if (props.tableMode === 'yx' || !rowGapTouched.value) {
+    return Math.max(24, Number(props.initialTableHeight) || 240);
+  }
+  const totalRows = (showHeader.value ? 1 : 0) + rows.value;
+  return Math.max(24, 2 + totalRows * (baseRowLineHeight.value + Math.max(0, rowGap.value)));
+});
+
+const onRowGapInput = (rawVal: string) => {
+  const trimmed = rawVal.trim();
+  if (trimmed === '') return;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return;
+  rowGap.value = Math.max(0, Math.min(80, Math.round(n)));
+  rowGapTouched.value = true;
+  hasCustomRowGap.value = true;
+};
+
+const draggingColIdx = ref<number | null>(null);
+
+const livePreviewComponent = computed<ScreenComponent>(() => ({
+  id: 'modal-table-preview',
+  type: 'metric-data-table',
+  name: '1:1预览',
+  x: 0,
+  y: 0,
+  width: Math.max(4, totalTableWidth.value),
+  height: effectivePreviewHeight.value,
+  style: {
+    fill: props.initialBgColor || '#000000',
+    stroke: props.initialBorderColor || '#000000',
+    strokeWidth: 1,
+    textColor: props.initialTextColor || '#ffffff',
+    fontSize: Math.max(10, Math.min(64, Number(props.initialFontSize) || 25)),
+    decimals: Math.max(0, Math.min(6, Number(props.initialDecimals ?? 2))),
+    trimZeros: props.initialTrimZeros !== false
+  },
+  customProps: {
+    rows: rows.value,
+    cols: cols.value,
+    showHeader: showHeader.value,
+    colHeaders: colHeaders.value,
+    colWidths: colWidths.value,
+    ...(hasCustomRowGap.value ? { rowGap: rowGap.value } : {}),
+    cells: cells.value,
+    decimals: Math.max(0, Math.min(6, Number(props.initialDecimals ?? 2))),
+    trimZeros: props.initialTrimZeros !== false
+  }
+}));
+
+const previewDividerOffsets = computed(() => {
+  const total = Math.max(1, totalTableWidth.value);
+  let acc = 0;
+  return colWidths.value.map((w, idx) => {
+    const safeW = Math.max(1, Math.round(Number(w) || 1));
+    acc += safeW;
+    return {
+      colIdx: idx,
+      width: safeW,
+      pct: (acc / total) * 100
+    };
+  });
+});
+
+// 根据画布上表格当前实际总宽度与各列宽，计算打开弹窗时每列的实际像素宽度（不设人工最小值限制）
+const computeActualColWidths = (colsCount: number, tableWidth: number, rawColWidths?: number[]): number[] => {
+  const safeCols = Math.max(1, colsCount);
+  const minColW = 1;
+  const maxColW = 2000;
+  const raw = Array.from({ length: safeCols }, (_, c) => {
+    const v = Number(rawColWidths?.[c]);
+    return Number.isFinite(v) && v > 0 ? v : 150;
+  });
+  const targetTotal = Number.isFinite(tableWidth) && tableWidth >= safeCols * minColW
+    ? Math.round(tableWidth)
+    : Math.round(raw.reduce((s, v) => s + v, 0));
+
+  const rawSum = raw.reduce((s, v) => s + v, 0) || (safeCols * 150);
+  const exact = raw.map(w => (w / rawSum) * targetTotal);
+  const widths = exact.map(v => Math.max(minColW, Math.min(maxColW, Math.floor(v))));
+  let diff = targetTotal - widths.reduce((s, v) => s + v, 0);
+
+  if (diff > 0) {
+    const order = exact
+      .map((v, i) => ({ i, frac: v - Math.floor(v) }))
+      .sort((a, b) => b.frac - a.frac);
+    let idx = 0;
+    while (diff > 0 && idx < order.length * 4) {
+      const targetIdx = order[idx % order.length].i;
+      if (widths[targetIdx] < maxColW) {
+        widths[targetIdx]++;
+        diff--;
+      }
+      idx++;
+    }
+  } else if (diff < 0) {
+    let guard = 0;
+    while (diff < 0 && guard < safeCols * 100) {
+      let maxIdx = -1;
+      let maxVal = minColW;
+      for (let i = 0; i < widths.length; i++) {
+        if (widths[i] > maxVal) {
+          maxVal = widths[i];
+          maxIdx = i;
+        }
+      }
+      if (maxIdx === -1) break;
+      widths[maxIdx]--;
+      diff++;
+      guard++;
+    }
+  }
+  return widths;
+};
+
+// 1:1 真实字号文字宽度测量，用于一键紧凑适配列宽 / 双击单列自适应
+let measureCanvasCtx: CanvasRenderingContext2D | null = null;
+const measureColumnCompactWidth = (colIdx: number): number => {
+  if (typeof document === 'undefined') return colWidths.value[colIdx] || 100;
+  if (!measureCanvasCtx) {
+    const canvas = document.createElement('canvas');
+    measureCanvasCtx = canvas.getContext('2d');
+  }
+  const ctx = measureCanvasCtx;
+  if (!ctx) return colWidths.value[colIdx] || 100;
+
+  const fontSize = Math.max(10, Math.min(64, Number(props.initialFontSize) || 25));
+  const bodyFont = getComputedStyle(document.body).fontFamily || 'system-ui, sans-serif';
+  const sansFont = `${fontSize}px ${bodyFont}`;
+  const boldSansFont = `bold ${fontSize}px ${bodyFont}`;
+  const monoBoldFont = `bold ${fontSize}px "JetBrains Mono", Consolas, monospace`;
+  const placeholderFont = `italic ${Math.round(fontSize * 0.85)}px ${bodyFont}`;
+
+  let maxTextWidth = 0;
+
+  if (showHeader.value) {
+    ctx.font = boldSansFont;
+    const hdrText = String(colHeaders.value[colIdx] ?? '');
+    maxTextWidth = Math.max(maxTextWidth, ctx.measureText(hdrText).width);
+  }
+
+  const dec = Math.max(0, Math.min(6, Number(props.initialDecimals ?? 2)));
+  const trimZ = props.initialTrimZeros !== false;
+  const sampleNum = dec > 0 ? Number(`88.${'8'.repeat(dec)}`) : 888;
+  const sampleFormatted = formatTruncatedNumber(sampleNum, dec, trimZ);
+
+  for (let r = 0; r < rows.value; r++) {
+    const cell = cells.value[r]?.[colIdx];
+    if (!cell) continue;
+    if (cell.mode === 'point') {
+      const pid = Number(cell.pointId);
+      if (Number.isFinite(pid) && pid > 0) {
+        ctx.font = monoBoldFont;
+        const liveVal = rawYcValues.get(pid) ?? rawDdValues.get(pid);
+        const liveStr = liveVal !== undefined && !isNaN(Number(liveVal))
+          ? formatTruncatedNumber(Number(liveVal), dec, trimZ)
+          : '';
+        maxTextWidth = Math.max(
+          maxTextWidth,
+          ctx.measureText(sampleFormatted).width,
+          liveStr ? ctx.measureText(liveStr).width : 0
+        );
+      } else {
+        ctx.font = placeholderFont;
+        maxTextWidth = Math.max(maxTextWidth, ctx.measureText('未关联').width);
+      }
+    } else {
+      ctx.font = sansFont;
+      const txt = String(cell.text ?? '');
+      if (txt) {
+        maxTextWidth = Math.max(maxTextWidth, ctx.measureText(txt).width);
+      }
+    }
+  }
+
+  // DataTableWidget 水平内边距 px-2 (16px) + 网格边框与亚像素余量 (7px)
+  return Math.max(1, Math.ceil(maxTextWidth + 23));
+};
+
+const autoFitColumnWidth = (colIdx: number) => {
+  if (colIdx < 0 || colIdx >= cols.value) return;
+  colWidths.value[colIdx] = measureColumnCompactWidth(colIdx);
+};
+
+const handleAutoFitAllColumns = () => {
+  const next: number[] = [];
+  for (let c = 0; c < cols.value; c++) {
+    next.push(measureColumnCompactWidth(c));
+  }
+  colWidths.value = next;
+};
+
+// 列宽拖拽调整 (直接调整该列实际像素宽度，无人工最小值限制)
 const startResizeColumn = (e: MouseEvent, colIdx: number) => {
   e.preventDefault();
   e.stopPropagation();
   const startX = e.clientX;
-  const startW = colWidths.value[colIdx] || 150;
+  const startW = colWidths.value[colIdx] || 1;
+  draggingColIdx.value = colIdx;
 
   const onMove = (ev: MouseEvent) => {
-    const nextW = Math.max(50, Math.min(600, Math.round(startW + (ev.clientX - startX))));
+    const nextW = Math.max(1, Math.min(2000, Math.round(startW + (ev.clientX - startX))));
     colWidths.value[colIdx] = nextW;
   };
 
   const onUp = () => {
+    draggingColIdx.value = null;
     window.removeEventListener('mousemove', onMove);
     window.removeEventListener('mouseup', onUp);
   };
 
   window.addEventListener('mousemove', onMove);
   window.addEventListener('mouseup', onUp);
-};
-
-const normalizeColWidth = (colIdx: number, raw: number) => {
-  const n = Number(raw);
-  colWidths.value[colIdx] = Number.isFinite(n) ? Math.max(50, Math.min(600, Math.round(n))) : 150;
 };
 
 // 左侧 4 级级联测点池状态
@@ -193,7 +423,7 @@ const filteredPoints = computed(() => {
 
 const resizeGrid = (nextR: number, nextC: number) => {
   const clampedR = Math.max(1, Math.min(30, Math.round(Number(nextR) || 1)));
-  const clampedC = Math.max(1, Math.min(10, Math.round(Number(nextC) || 1)));
+  const clampedC = Math.max(1, Math.min(30, Math.round(Number(nextC) || 1)));
   rows.value = clampedR;
   cols.value = clampedC;
 
@@ -202,7 +432,7 @@ const resizeGrid = (nextR: number, nextC: number) => {
   for (let c = 0; c < clampedC; c++) {
     nextHeaders.push(colHeaders.value[c] !== undefined ? colHeaders.value[c] : `列 ${c + 1}`);
     const w = Number(colWidths.value[c]);
-    nextWidths.push(Number.isFinite(w) && w >= 50 ? w : 150);
+    nextWidths.push(Number.isFinite(w) && w >= 1 ? Math.round(w) : 150);
   }
   colHeaders.value = nextHeaders;
   colWidths.value = nextWidths;
@@ -226,6 +456,20 @@ const resizeGrid = (nextR: number, nextC: number) => {
   if (activeCell.value.c >= clampedC) activeCell.value.c = clampedC - 1;
 };
 
+const onRowsInputChange = (e: Event) => {
+  const input = e.target as HTMLInputElement;
+  const raw = input.valueAsNumber;
+  resizeGrid(Number.isFinite(raw) ? raw : 1, cols.value);
+  input.value = String(rows.value);
+};
+
+const onColsInputChange = (e: Event) => {
+  const input = e.target as HTMLInputElement;
+  const raw = input.valueAsNumber;
+  resizeGrid(rows.value, Number.isFinite(raw) ? raw : 1);
+  input.value = String(cols.value);
+};
+
 watch(
   () => props.visible,
   (isOpen) => {
@@ -234,10 +478,10 @@ watch(
 
     const isYx = props.tableMode === 'yx';
     pointCategory.value = isYx ? 'yx' : 'yc';
-    autoFillLeftName.value = !isYx;
+    autoFillLeftName.value = false;
 
     const initR = Math.max(1, Math.min(30, Number(props.initialRows) || 4));
-    const initC = Math.max(1, Math.min(10, Number(props.initialCols) || 3));
+    const initC = Math.max(1, Math.min(30, Number(props.initialCols) || 3));
     rows.value = initR;
     cols.value = initC;
     showHeader.value = isYx
@@ -245,14 +489,19 @@ watch(
       : (props.initialShowHeader !== false);
 
     const hdrs: string[] = [];
-    const widths: number[] = [];
     for (let c = 0; c < initC; c++) {
       hdrs.push(props.initialHeaders?.[c] !== undefined ? String(props.initialHeaders[c]) : `列 ${c + 1}`);
-      const w = Number(props.initialColWidths?.[c]);
-      widths.push(Number.isFinite(w) && w >= 50 ? w : 150);
     }
     colHeaders.value = hdrs;
-    colWidths.value = widths;
+    colWidths.value = isYx
+      ? Array.from({ length: initC }, () => 180)
+      : computeActualColWidths(initC, Number(props.initialTableWidth) || 520, props.initialColWidths);
+
+    const totalInitRows = (showHeader.value ? 1 : 0) + initR;
+    const initH = Math.max(24, Number(props.initialTableHeight) || 240);
+    rowGap.value = Math.max(0, Math.min(80, Math.round((initH - 2) / totalInitRows - baseRowLineHeight.value)));
+    rowGapTouched.value = false;
+    hasCustomRowGap.value = props.initialRowGap !== undefined && Number.isFinite(Number(props.initialRowGap));
 
     const matrix: TableCellConfig[][] = [];
     for (let r = 0; r < initR; r++) {
@@ -286,6 +535,7 @@ watch(
     activeCell.value = found;
     searchQuery.value = '';
     batchIdOffset.value = '';
+    batchColWidth.value = '';
 
     if (scadaFacilities.value.length > 0 && !selectedFacId.value) {
       const f = scadaFacilities.value[0];
@@ -409,6 +659,16 @@ const handleBatchAdjustIds = () => {
   }
 };
 
+const handleBatchAdjustColWidths = () => {
+  const raw = Math.round(Number(batchColWidth.value));
+  if (!Number.isFinite(raw) || raw < 1) {
+    return;
+  }
+  const clampedW = Math.max(1, Math.min(2000, raw));
+  batchColWidth.value = clampedW;
+  colWidths.value = Array.from({ length: cols.value }, () => clampedW);
+};
+
 const handleStripPrefix = () => {
   if (showHeader.value) {
     colHeaders.value = colHeaders.value.map(h => stripChineseTablePrefix(String(h ?? '')));
@@ -467,6 +727,9 @@ const handleConfirm = () => {
     showHeader: showHeader.value,
     colHeaders: [...colHeaders.value],
     colWidths: [...colWidths.value],
+    ...(props.tableMode !== 'yx' && rowGapTouched.value
+      ? { rowGap: rowGap.value, tableHeight: effectivePreviewHeight.value }
+      : {}),
     cells: JSON.parse(JSON.stringify(cells.value))
   });
 };
@@ -512,9 +775,9 @@ const handleConfirm = () => {
         </header>
 
         <!-- 主体双栏 -->
-        <div class="flex-1 flex overflow-hidden bg-[#ebe4d4]">
+        <div class="flex-1 min-h-0 flex overflow-hidden bg-[#ebe4d4]">
           <!-- 左栏：测点级联选择池 -->
-          <div class="w-[370px] shrink-0 border-r border-[#cfc5b0] bg-[#ebe4d4] flex flex-col">
+          <div class="w-[370px] shrink-0 min-h-0 overflow-hidden border-r border-[#cfc5b0] bg-[#ebe4d4] flex flex-col">
             <div class="p-2.5 border-b border-[#cfc5b0] bg-[#e5decb] space-y-2">
               <div
                 v-if="tableMode === 'yx'"
@@ -611,7 +874,7 @@ const handleConfirm = () => {
               </label>
             </div>
 
-            <div class="flex-1 overflow-y-auto bg-white">
+            <div class="flex-1 min-h-0 overflow-y-auto bg-white table-modal-scrollbar">
               <table class="w-full border-collapse text-xs">
                 <thead class="sticky top-0 bg-[#e5decb] border-b border-[#cfc5b0] z-10">
                   <tr>
@@ -665,15 +928,15 @@ const handleConfirm = () => {
           </div>
 
           <!-- 右栏：可视化表格编辑区 -->
-          <div class="flex-1 flex flex-col overflow-hidden bg-[#f2eee3]">
+          <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[#f2eee3]">
             <!-- 顶部便捷操作条 -->
-            <div class="p-2.5 border-b border-[#cfc5b0] bg-[#e5decb] flex flex-wrap items-center justify-between gap-2">
+            <div class="p-2.5 border-b border-[#cfc5b0] bg-[#e5decb] flex flex-wrap items-center justify-between gap-2 shrink-0">
               <div class="flex items-center gap-3">
                 <div class="flex items-center gap-1">
                   <span class="text-xs font-extrabold text-black">行数</span>
                   <input
                     :value="rows"
-                    @change="resizeGrid(($event.target as HTMLInputElement).valueAsNumber, cols)"
+                    @change="onRowsInputChange"
                     type="number"
                     min="1"
                     max="30"
@@ -684,10 +947,22 @@ const handleConfirm = () => {
                   <span class="text-xs font-extrabold text-black">列数</span>
                   <input
                     :value="cols"
-                    @change="resizeGrid(rows, ($event.target as HTMLInputElement).valueAsNumber)"
+                    @change="onColsInputChange"
                     type="number"
                     min="1"
-                    max="10"
+                    max="30"
+                    class="w-14 bg-white border border-[#b8ad96] rounded px-1.5 py-1 text-xs font-mono font-bold text-black text-center"
+                  />
+                </div>
+                <div v-if="tableMode !== 'yx'" class="flex items-center gap-1" title="调整表格每行间距(px)">
+                  <span class="text-xs font-extrabold text-black">行间距</span>
+                  <input
+                    :value="rowGap"
+                    @input="onRowGapInput(($event.target as HTMLInputElement).value)"
+                    type="number"
+                    min="0"
+                    max="80"
+                    step="1"
                     class="w-14 bg-white border border-[#b8ad96] rounded px-1.5 py-1 text-xs font-mono font-bold text-black text-center"
                   />
                 </div>
@@ -718,6 +993,41 @@ const handleConfirm = () => {
                     <span>批量调整</span>
                   </button>
                 </div>
+                <div
+                  v-if="tableMode !== 'yx'"
+                  class="flex items-center gap-1 bg-[#dfd6bf] px-1.5 py-0.5 rounded border border-[#b8ad96]"
+                >
+                  <input
+                    v-model.number="batchColWidth"
+                    type="number"
+                    min="1"
+                    max="2000"
+                    step="10"
+                    placeholder="列宽px(如120)"
+                    @keydown.enter.prevent="handleBatchAdjustColWidths"
+                    class="w-28 bg-white border border-[#b8ad96] rounded px-1.5 py-0.5 text-xs font-mono font-bold text-black focus:outline-hidden focus:border-sky-700"
+                    title="输入目标像素宽度 (1~2000)，将所有列批量调整为该宽度"
+                  />
+                  <button
+                    type="button"
+                    @click="handleBatchAdjustColWidths"
+                    class="px-2 py-0.5 rounded bg-white hover:bg-[#f2eee3] border border-[#b8ad96] text-black text-xs font-extrabold flex items-center gap-1 cursor-pointer transition-colors"
+                    title="将表格所有列宽度批量设置为指定像素值"
+                  >
+                    <Columns class="w-3 h-3 text-sky-800" />
+                    <span>批量调列宽</span>
+                  </button>
+                </div>
+                <button
+                  v-if="tableMode !== 'yx'"
+                  type="button"
+                  @click="handleAutoFitAllColumns"
+                  class="px-2.5 py-1 rounded bg-sky-50 hover:bg-sky-100 border border-sky-400 text-xs font-extrabold text-sky-900 flex items-center gap-1 cursor-pointer"
+                  title="按画板真实字号与字段内容自动计算最紧凑的列宽（无截断且不浪费空白）"
+                >
+                  <Columns class="w-3.5 h-3.5 text-sky-700" />
+                  <span>紧凑适配列宽</span>
+                </button>
                 <button
                   type="button"
                   @click="handleClearColumn"
@@ -739,47 +1049,52 @@ const handleConfirm = () => {
               </div>
             </div>
 
+            <!-- 1:1 画板实际效果实时预览与列宽直接拖拽区（遥测电度表格专用） -->
+            <div v-if="tableMode !== 'yx'" class="px-3 py-2 border-b border-[#cfc5b0] bg-[#e9e2d2] shrink-0">
+              <div class="max-h-[195px] overflow-auto bg-[#080f1e] p-2 rounded border border-[#9e947e] table-modal-scrollbar-dark">
+                <div
+                  class="relative shrink-0"
+                  :style="{
+                    width: `${Math.max(4, totalTableWidth)}px`,
+                    height: `${effectivePreviewHeight}px`
+                  }"
+                >
+                  <DataTableWidget :component="livePreviewComponent" :preview-mode="false" />
+                  <!-- 1:1 列分割线拖拽手柄 -->
+                  <div class="absolute top-0 bottom-0 left-[1px] right-[1px] pointer-events-none">
+                    <div
+                      v-for="divItem in previewDividerOffsets"
+                      :key="divItem.colIdx"
+                      @mousedown="startResizeColumn($event, divItem.colIdx)"
+                      @dblclick.stop.prevent="autoFitColumnWidth(divItem.colIdx)"
+                      class="absolute top-0 bottom-0 w-2.5 -ml-[5px] pointer-events-auto cursor-col-resize group flex justify-center z-20"
+                      :style="{ left: `${divItem.pct}%` }"
+                      :title="`拖动调整第${divItem.colIdx + 1}列宽度 (当前 ${divItem.width}px)，双击自动贴合内容`"
+                    >
+                      <div
+                        class="w-[2px] h-full transition-colors"
+                        :class="draggingColIdx === divItem.colIdx ? 'bg-cyan-400 shadow-[0_0_6px_#22d3ee]' : 'bg-transparent group-hover:bg-cyan-400/90'"
+                      />
+                      <span
+                        v-if="draggingColIdx === divItem.colIdx"
+                        class="absolute top-1 left-2 px-1.5 py-0.5 rounded bg-slate-900/95 border border-cyan-400 text-[10px] font-mono font-bold text-cyan-300 whitespace-nowrap pointer-events-none"
+                      >
+                        第{{ divItem.colIdx + 1 }}列: {{ divItem.width }}px
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <!-- 表格编辑网格 -->
-            <div class="flex-1 overflow-auto p-3">
+            <div class="flex-1 min-h-0 min-w-0 overflow-auto p-3 table-modal-scrollbar">
               <table class="w-max min-w-full border-collapse bg-white border border-[#b8ad96] text-xs table-fixed">
                 <colgroup>
                   <col style="width: 44px" />
-                  <col v-for="(w, cIdx) in colWidths" :key="cIdx" :style="{ width: tableMode === 'yx' ? '180px' : `${w}px` }" />
+                  <col v-for="cIdx in cols" :key="cIdx" style="width: 170px" />
                 </colgroup>
                 <thead>
-                  <!-- 列宽调整行 (遥测电度表格支持拖拽列边缘或输入像素值，遥信光子牌默认等宽) -->
-                  <tr v-if="tableMode !== 'yx'" class="bg-[#ebe4d4] border-b border-[#b8ad96]">
-                    <th class="px-1 py-1 border-r border-[#b8ad96] text-center text-[10px] font-bold text-[#5c5446]">
-                      列宽
-                    </th>
-                    <th
-                      v-for="(w, cIdx) in colWidths"
-                      :key="cIdx"
-                      class="relative px-1.5 py-1 border-r border-[#b8ad96] font-normal"
-                      :class="activeCell.c === cIdx ? 'bg-sky-50' : ''"
-                    >
-                      <div class="flex items-center justify-center gap-1">
-                        <span class="text-[10px] font-bold text-[#5c5446]">第{{ cIdx + 1 }}列</span>
-                        <input
-                          :value="w"
-                          @change="normalizeColWidth(cIdx, ($event.target as HTMLInputElement).valueAsNumber)"
-                          type="number"
-                          min="50"
-                          max="600"
-                          class="w-12 bg-white border border-[#b8ad96] rounded px-1 py-0.5 text-[11px] font-mono font-bold text-black text-center focus:outline-hidden focus:border-sky-700"
-                          title="输入列宽 (px)"
-                        />
-                        <span class="text-[10px] font-mono text-[#6e6556]">px</span>
-                      </div>
-                      <!-- 右边缘列宽拖拽把手 -->
-                      <div
-                        @mousedown="startResizeColumn($event, cIdx)"
-                        class="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-sky-600/50 transition-colors"
-                        title="按住左右拖动调整该列宽度"
-                      ></div>
-                    </th>
-                  </tr>
-
                   <!-- 表头标题行 -->
                   <tr v-if="showHeader" class="bg-[#e5decb]">
                     <th class="px-1 py-1.5 border border-[#b8ad96] text-center font-mono font-bold text-[#5c5446]">
@@ -788,7 +1103,7 @@ const handleConfirm = () => {
                     <th
                       v-for="(h, cIdx) in colHeaders"
                       :key="cIdx"
-                      class="relative p-1 border border-[#b8ad96]"
+                      class="p-1 border border-[#b8ad96]"
                       :class="activeCell.c === cIdx ? 'bg-sky-100/80' : ''"
                     >
                       <input
@@ -798,11 +1113,6 @@ const handleConfirm = () => {
                         placeholder="列标题"
                         class="w-full bg-transparent px-1.5 py-0.5 text-center font-extrabold text-black focus:bg-white focus:outline-hidden rounded"
                       />
-                      <div
-                        @mousedown="startResizeColumn($event, cIdx)"
-                        class="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-sky-600/50 transition-colors"
-                        title="按住左右拖动调整该列宽度"
-                      ></div>
                     </th>
                   </tr>
                 </thead>
@@ -876,7 +1186,7 @@ const handleConfirm = () => {
             </div>
 
             <!-- 底部确认操作栏 -->
-            <footer class="h-13 px-4 bg-[#e5decb] border-t border-[#cfc5b0] flex items-center justify-end gap-2 shrink-0">
+            <footer class="h-12 px-4 bg-[#e5decb] border-t border-[#cfc5b0] flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
                 @click="emit('close')"
@@ -899,3 +1209,44 @@ const handleConfirm = () => {
     </div>
   </Teleport>
 </template>
+
+<style scoped>
+/* 禁用 Chromium/Electron OverlayScrollbar 自动隐藏行为，确保内容超出时横竖滚动条始终清晰常显 */
+.table-modal-scrollbar::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.table-modal-scrollbar::-webkit-scrollbar-track {
+  background: #e5decb;
+}
+.table-modal-scrollbar::-webkit-scrollbar-thumb {
+  background: #9e947e;
+  border-radius: 5px;
+  border: 2px solid #e5decb;
+}
+.table-modal-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #756b57;
+}
+.table-modal-scrollbar::-webkit-scrollbar-corner {
+  background: #e5decb;
+}
+
+.table-modal-scrollbar-dark::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+.table-modal-scrollbar-dark::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+.table-modal-scrollbar-dark::-webkit-scrollbar-thumb {
+  background: #475569;
+  border-radius: 5px;
+  border: 2px solid #0f172a;
+}
+.table-modal-scrollbar-dark::-webkit-scrollbar-thumb:hover {
+  background: #64748b;
+}
+.table-modal-scrollbar-dark::-webkit-scrollbar-corner {
+  background: #0f172a;
+}
+</style>

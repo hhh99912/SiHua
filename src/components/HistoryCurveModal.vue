@@ -34,6 +34,12 @@ import {
   ScadaHistorySampleSeries,
   ScadaSampleMode
 } from '../utils/scadaClient';
+import {
+  requestScadaPrint,
+  ScadaPrintDocument,
+  ScadaPrintColumn,
+  ScadaPrintCellValue
+} from '../utils/printerService';
 
 interface Props {
   visible?: boolean;
@@ -1325,7 +1331,163 @@ const handleExportCsv = () => {
 };
 
 const handlePrint = () => {
-  window.print();
+  const timeSubtitle = `查询时段: ${startTimeStr.value} ~ ${endTimeStr.value} · 步长: ${timePace.value}s · 测点数: ${selectedChannels.value.length}`;
+
+  if (activeViewTab.value === 'table') {
+    const allRows = alignedDetailRows.value.length > 0 ? alignedDetailRows.value : buildAlignedDetailRows();
+    const maxPrintRows = 2000;
+    const printList = allRows.slice(0, maxPrintRows);
+
+    const columns: ScadaPrintColumn[] = [
+      { key: 'seq', label: '序号', align: 'center', width: '54px', mono: true },
+      { key: 'time', label: '采样时间', align: 'center', width: '148px', mono: true },
+      ...selectedChannels.value.map((ch): ScadaPrintColumn => ({
+        key: ch.key,
+        label: `${ch.devName ? ch.devName + ' · ' : ''}${ch.name}${ch.unit ? ` (${ch.unit})` : ''}`,
+        align: 'right',
+        mono: true
+      }))
+    ];
+
+    const rows: Array<Record<string, ScadaPrintCellValue>> = printList.map((row, idx) => {
+      const record: Record<string, ScadaPrintCellValue> = {
+        seq: idx + 1,
+        time: row.timeStr
+      };
+      for (const ch of selectedChannels.value) {
+        const cell = row.values[ch.key];
+        record[ch.key] = !cell || cell.isNull || cell.val === null ? '--' : formatNumber(cell.val);
+      }
+      return record;
+    });
+
+    const printDoc: ScadaPrintDocument = {
+      title: '历史采样数据明细报表',
+      subtitle: timeSubtitle,
+      metaLeft: `有效采样行数: ${allRows.length} 行${printList.length < allRows.length ? ` · 本次预览/打印前 ${printList.length} 行` : ''}`,
+      kind: 'table',
+      columns,
+      rows,
+      emptyText: '暂无历史采样明细数据'
+    };
+
+    requestScadaPrint({
+      title: '历史采样数据明细打印',
+      landscape: true,
+      document: printDoc
+    });
+    return;
+  }
+
+  if (activeViewTab.value === 'stats') {
+    const statsList = channelStatsRows.value || [];
+    const hasExact = exactMaxMinMap.value.size > 0;
+    const columns: ScadaPrintColumn[] = [
+      { key: 'seq', label: '序号', align: 'center', width: '48px', mono: true },
+      { key: 'name', label: '测点名称', align: 'left', width: '18%' },
+      { key: 'unit', label: '单位', align: 'center', width: '56px' },
+      { key: 'points', label: '有效/总点', align: 'center', width: '78px', mono: true },
+      { key: 'completeness', label: '完整率', align: 'center', width: '62px', mono: true },
+      { key: 'maxVal', label: '最大值', align: 'right', width: '76px', mono: true },
+      { key: 'maxTime', label: '最大值时刻', align: 'center', width: '132px', mono: true },
+      { key: 'minVal', label: '最小值', align: 'right', width: '76px', mono: true },
+      { key: 'minTime', label: '最小值时刻', align: 'center', width: '132px', mono: true },
+      { key: 'avgVal', label: '均值', align: 'right', width: '74px', mono: true },
+      { key: 'deltaVal', label: '首末差值', align: 'right', width: '74px', mono: true }
+    ];
+    if (hasExact) {
+      columns.push({ key: 'exact', label: '库内极值(大/小)', align: 'center', width: '115px', mono: true });
+    }
+    columns.push({ key: 'status', label: '状态', align: 'center', width: '64px' });
+
+    const rows: Array<Record<string, ScadaPrintCellValue>> = statsList.map((r, idx) => ({
+      seq: idx + 1,
+      name: `${r.devName ? r.devName + ' · ' : ''}${r.name}`,
+      unit: r.unit || '-',
+      points: `${r.validCount}/${r.totalPoints}`,
+      completeness: r.completeness,
+      maxVal: formatNumber(r.maxVal),
+      maxTime: r.maxTime || '-',
+      minVal: formatNumber(r.minVal),
+      minTime: r.minTime || '-',
+      avgVal: formatNumber(r.avgVal),
+      deltaVal: formatNumber(r.deltaVal),
+      exact: hasExact
+        ? (r.exactMaxVal !== null || r.exactMinVal !== null
+            ? `${formatNumber(r.exactMaxVal)} / ${formatNumber(r.exactMinVal)}`
+            : '-')
+        : '-',
+      status: {
+        text: r.ok ? '正常' : (r.msg || '异常'),
+        color: r.ok ? '#15803d' : '#b91c1c',
+        bold: !r.ok
+      }
+    }));
+
+    const printDoc: ScadaPrintDocument = {
+      title: '历史曲线统计分析报表',
+      subtitle: timeSubtitle,
+      metaLeft: `统计通道数: ${statsList.length} 路 · 总有效采样点: ${totalValidSamples.value}`,
+      kind: 'table',
+      columns,
+      rows,
+      emptyText: '暂无通道统计数据（请先选择测点并查询）'
+    };
+
+    requestScadaPrint({
+      title: '历史曲线统计分析打印',
+      landscape: true,
+      document: printDoc
+    });
+    return;
+  }
+
+  // 默认：曲线图标签页（导出高清 ECharts 快照 + 通道极值摘要表，支持自动续页）
+  let imageDataUrl = '';
+  if (chartInstance) {
+    try {
+      imageDataUrl = chartInstance.getDataURL({
+        type: 'png',
+        pixelRatio: 2,
+        backgroundColor: '#000000'
+      });
+    } catch {}
+  }
+
+  const summaryColumns: ScadaPrintColumn[] = [
+    { key: 'name', label: '曲线通道名称', align: 'left', width: '24%' },
+    { key: 'unit', label: '单位', align: 'center', width: '60px' },
+    { key: 'points', label: '有效点数', align: 'center', width: '80px', mono: true },
+    { key: 'maxVal', label: '最大值 (时刻)', align: 'right', mono: true },
+    { key: 'minVal', label: '最小值 (时刻)', align: 'right', mono: true },
+    { key: 'avgVal', label: '均值', align: 'right', width: '90px', mono: true }
+  ];
+
+  const summaryRows: Array<Record<string, ScadaPrintCellValue>> = (channelStatsRows.value || []).map((r) => ({
+    name: `${r.devName ? r.devName + ' · ' : ''}${r.name}`,
+    unit: r.unit || '-',
+    points: `${r.validCount}/${r.totalPoints}`,
+    maxVal: `${formatNumber(r.maxVal)} (${r.maxTime || '-'})`,
+    minVal: `${formatNumber(r.minVal)} (${r.minTime || '-'})`,
+    avgVal: formatNumber(r.avgVal)
+  }));
+
+  const printDoc: ScadaPrintDocument = {
+    title: '历史趋势曲线分析图',
+    subtitle: timeSubtitle,
+    metaLeft: `总有效采样点: ${totalValidSamples.value} · 视图: 趋势曲线与极值摘要`,
+    kind: 'chart',
+    imageDataUrl,
+    chartSummaryColumns: summaryColumns,
+    chartSummaryRows: summaryRows,
+    emptyText: '暂无曲线图形数据，请先选择测点并点击查询'
+  };
+
+  requestScadaPrint({
+    title: '历史趋势曲线打印',
+    landscape: true,
+    document: printDoc
+  });
 };
 
 const handleReset = () => {

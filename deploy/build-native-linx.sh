@@ -229,12 +229,17 @@ fi
 
 # 6. 针对硬件的全部优化 (Intel 2代核显 i915 / Mesa CPU 多核软渲染)
 CPU_CORES=$(nproc 2>/dev/null || echo 4)
+if [ "$CPU_CORES" -ge 4 ]; then
+  LP_THREADS=2
+else
+  LP_THREADS=1
+fi
 EXTRA_GPU_FLAGS=()
 if [ "$ENABLE_FORCE_SOFT_GPU" = "1" ]; then
-  echo "[图形渲染] Mesa 多核 CPU 软渲染模式 (线程数: $CPU_CORES)"
+  echo "[图形渲染] Mesa CPU 软渲染安全线程模式 (单进程线程上限: $LP_THREADS / 总核数: $CPU_CORES)"
   export LIBGL_ALWAYS_SOFTWARE=1
   export GALLIUM_DRIVER=llvmpipe
-  export LP_NUM_THREADS=$CPU_CORES
+  export LP_NUM_THREADS=$LP_THREADS
   EXTRA_GPU_FLAGS=(
     "--disable-gpu"
     "--disable-gpu-compositing"
@@ -279,7 +284,7 @@ exec "$APP_EXEC" \
   --enable-font-antialiasing \
   --force-color-profile=srgb \
   --gtk-version=3 \
-  --js-flags="--max-old-space-size=2048 --expose-gc" \
+  --js-flags="--max-old-space-size=2048" \
   --disable-component-update \
   --disable-sync \
   --disable-domain-reliability \
@@ -292,6 +297,168 @@ exec "$APP_EXEC" \
 EOF
 
 chmod +x "${UNPACKED_DIR}/run.sh"
+
+echo "=== 步骤 3.1: 注入彻底关闭 Electron 进程脚本 (stop.sh) ==="
+cat > "${UNPACKED_DIR}/stop.sh" << 'EOF'
+#!/bin/bash
+# ==============================================================================
+# 凝思安全操作系统 (Linx OS) Electron SCADA 彻底关闭脚本
+# 功能：
+# 1. 精准定位当前目录下的 Electron 主进程及其全部子进程 (renderer/zygote/gpu/utility)
+# 2. 先发送 SIGTERM 优雅退出，超时后使用 SIGKILL (-9) 彻底清理残留进程
+# 3. 清理残留的 Chromium Singleton* 单例锁文件，确保下次 ./run.sh 正常拉起
+# ==============================================================================
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF_PID=$$
+
+APP_EXEC=$(find "$SCRIPT_DIR" -maxdepth 1 -type f -executable ! -name '*.so*' ! -name '*.sh' ! -name '*.bin' ! -name '*.pak' ! -name 'chrome*' | head -n 1)
+if [ -z "$APP_EXEC" ]; then
+  APP_EXEC=$(find "$SCRIPT_DIR" -maxdepth 1 -type f -executable ! -name '*.so*' ! -name '*.sh' ! -name 'chrome*' | head -n 1)
+fi
+
+BIN_NAME="datav-scada-studio"
+APP_EXEC_REAL=""
+if [ -n "$APP_EXEC" ]; then
+  BIN_NAME="$(basename "$APP_EXEC")"
+  APP_EXEC_REAL="$(readlink -f "$APP_EXEC" 2>/dev/null || echo "$APP_EXEC")"
+fi
+
+collect_target_pids() {
+  local pids=""
+  local p exe_path
+
+  # 1) 通过 /proc/<pid>/exe 精准匹配当前目录的 Electron 二进制（含主进程与各 Chromium 子进程）
+  if [ -n "$APP_EXEC_REAL" ]; then
+    for exe_link in /proc/[0-9]*/exe; do
+      [ -L "$exe_link" ] || continue
+      p="${exe_link#/proc/}"
+      p="${p%/exe}"
+      [ "$p" = "$SELF_PID" ] && continue
+      exe_path=$(readlink -f "$exe_link" 2>/dev/null || true)
+      exe_path="${exe_path% (deleted)}"
+      if [ "$exe_path" = "$APP_EXEC_REAL" ]; then
+        pids="$pids $p"
+      fi
+    done
+  fi
+
+  # 2) 兜底按可执行路径、目录或进程名匹配命令行（排除 stop.sh 自身及当前 shell）
+  while read -r p cmd; do
+    [ -z "$p" ] && continue
+    [ "$p" = "$SELF_PID" ] && continue
+    [ "$p" = "$PPID" ] && continue
+    case "$cmd" in
+      *"stop.sh"*) continue ;;
+    esac
+    if [[ -n "$APP_EXEC" && "$cmd" == *"$APP_EXEC"* ]] || \
+       [[ "$cmd" == *"$SCRIPT_DIR/"* ]] || \
+       [[ "$cmd" =~ (^|[[:space:]]|/)${BIN_NAME}([[:space:]]|$) ]]; then
+      pids="$pids $p"
+    fi
+  done < <(ps -eo pid=,args= 2>/dev/null)
+
+  # 3) 递归收集上述进程的残留子孙进程
+  local all_pids
+  all_pids=$(printf '%s\n' $pids | grep -E '^[0-9]+$' | sort -u)
+  if [ -n "$all_pids" ]; then
+    local queue="$all_pids"
+    while [ -n "$queue" ]; do
+      local next_queue=""
+      for parent_pid in $queue; do
+        local children
+        children=$(pgrep -P "$parent_pid" 2>/dev/null || true)
+        for c in $children; do
+          [ "$c" = "$SELF_PID" ] && continue
+          if ! printf '%s\n' "$all_pids" | grep -qx "$c"; then
+            all_pids=$(printf '%s\n%s\n' "$all_pids" "$c")
+            next_queue="$next_queue $c"
+          fi
+        done
+      done
+      queue="$next_queue"
+    done
+  fi
+
+  printf '%s\n' "$all_pids" | grep -E '^[0-9]+$' | sort -u
+}
+
+PIDS=$(collect_target_pids)
+if [ -z "$PIDS" ]; then
+  echo "[停止] 未检测到正在运行的 ${BIN_NAME} Electron 进程。"
+else
+  # 优先仅向 Electron 主进程（cmdline 不含 --type=）发送 SIGTERM，
+  # 触发与底栏“退出程序”一致的干净销毁流程，避免先杀渲染进程触发异常中断提示框
+  MAIN_PIDS=""
+  for p in $PIDS; do
+    cmdline=""
+    if [ -r "/proc/$p/cmdline" ]; then
+      cmdline=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)
+    else
+      cmdline=$(ps -p "$p" -o args= 2>/dev/null || true)
+    fi
+    case "$cmdline" in
+      *"--type="*) ;;
+      *) MAIN_PIDS="$MAIN_PIDS $p" ;;
+    esac
+  done
+
+  if [ -n "$MAIN_PIDS" ]; then
+    echo "[停止] 正在通知 Electron 主进程安全退出..."
+    printf '%s\n' $MAIN_PIDS | xargs -r kill -TERM 2>/dev/null || true
+  else
+    COUNT=$(printf '%s\n' "$PIDS" | wc -l | tr -d ' ')
+    echo "[停止] 发现 ${COUNT} 个相关进程，正在发送 SIGTERM 优雅退出..."
+    printf '%s\n' "$PIDS" | xargs -r kill -TERM 2>/dev/null || true
+  fi
+
+  # 快速轮询退出状态（每 50ms 检查一次，最多等待 1.5 秒）
+  for _ in $(seq 1 30); do
+    REMAIN=$(collect_target_pids)
+    if [ -z "$REMAIN" ]; then
+      break
+    fi
+    sleep 0.05
+  done
+
+  # 若仍有残留进程，先补发 SIGTERM，短等后再 SIGKILL (-9) 兜底
+  REMAIN=$(collect_target_pids)
+  if [ -n "$REMAIN" ]; then
+    printf '%s\n' "$REMAIN" | xargs -r kill -TERM 2>/dev/null || true
+    for _ in $(seq 1 6); do
+      sleep 0.05
+      REMAIN=$(collect_target_pids)
+      [ -z "$REMAIN" ] && break
+    done
+  fi
+
+  for _ in 1 2; do
+    REMAIN=$(collect_target_pids)
+    [ -z "$REMAIN" ] && break
+    echo "[停止] 仍有进程未退出，正在执行 SIGKILL (-9) 强制清理..."
+    printf '%s\n' "$REMAIN" | xargs -r kill -KILL 2>/dev/null || true
+    sleep 0.1
+  done
+fi
+
+FINAL_REMAIN=$(collect_target_pids)
+if [ -n "$FINAL_REMAIN" ]; then
+  echo "[警告] 仍有以下进程未能关闭 (可能需要 sudo 权限):"
+  ps -fp $(printf '%s' "$FINAL_REMAIN" | tr '\n' ',' | sed 's/,$//') 2>/dev/null || printf '%s\n' "$FINAL_REMAIN"
+  exit 1
+fi
+
+# 清理可能残留的 Chromium 单例锁文件，避免下次启动失败
+for lock_dir in "$HOME/.config/${BIN_NAME}" "$HOME/.config/datav-scada-studio"; do
+  if [ -d "$lock_dir" ]; then
+    rm -f "$lock_dir"/SingletonLock "$lock_dir"/SingletonSocket "$lock_dir"/SingletonCookie 2>/dev/null || true
+  fi
+done
+
+echo "[完成] Electron 应用 (${BIN_NAME}) 及全部关联子进程已彻底关闭。"
+EOF
+
+chmod +x "${UNPACKED_DIR}/stop.sh"
 
 # 将诊断分析脚本同步打包进发布目录，方便现场一键执行
 if [ -f "deploy/linx-crash-diagnose.sh" ]; then
@@ -309,4 +476,5 @@ echo "👉 传输步骤："
 echo "   1. scp $PACKAGE_NAME semp@<凝思工控机IP>:~/"
 echo "   2. 登录凝思工控机: tar -xzf $PACKAGE_NAME"
 echo "   3. 启动应用: cd linux-unpacked && ./run.sh"
+echo "   4. 彻底关闭: cd linux-unpacked && ./stop.sh"
 echo "========================================================"

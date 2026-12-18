@@ -24,6 +24,16 @@ const handcartState = computed(() => {
   const isTest = resolved.isTest || resolved.numericValue === 0 || resolved.numericValue === 3;
   const posColor = isWorking ? '#ff3344' : (isTest ? '#00f2ff' : '#00e676');
 
+  const svgScale = Math.max(
+    0.3,
+    Math.min(
+      (Number(props.component.width) || 70) / 70,
+      (Number(props.component.height) || 80) / 80
+    )
+  );
+  const rawStrokeW = Number(style.strokeWidth) || 2;
+  const scaleRound = (px: number) => Math.round((px / svgScale) * 100) / 100;
+
   return {
     isWorking,
     isTest,
@@ -31,7 +41,10 @@ const handcartState = computed(() => {
     statusText: resolved.statusText,
     numericValue: resolved.numericValue,
     stroke: style.stroke || posColor,
-    strokeWidth: style.strokeWidth || 2
+    strokeWidth: scaleRound(rawStrokeW),
+    bladeStrokeWidth: scaleRound(rawStrokeW + 1),
+    frameStrokeWidth: scaleRound(1.2),
+    frameDashArray: `${scaleRound(3)} ${scaleRound(3)}`
   };
 });
 </script>
@@ -43,9 +56,10 @@ const handcartState = computed(() => {
       class="w-full h-full overflow-visible"
       viewBox="0 0 70 80" 
       preserveAspectRatio="xMidYMid meet"
+      shape-rendering="geometricPrecision"
     >
       <!-- Fixed Outer Cabinet Guide Frame (Dashed, High Brightness) -->
-      <rect x="8" y="8" width="54" height="64" rx="2" fill="none" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="3 3" stroke-opacity="0.8" />
+      <rect x="8" y="8" width="54" height="64" rx="2" fill="none" stroke="#38bdf8" :stroke-width="handcartState.frameStrokeWidth" :stroke-dasharray="handcartState.frameDashArray" stroke-opacity="0.8" />
       
       <!-- Top Fixed Contact Pin -->
       <circle cx="35" cy="8" r="3" :fill="handcartState.stroke" />
@@ -68,14 +82,14 @@ const handcartState = computed(() => {
         v-if="handcartState.isWorking"
         x1="35" y1="24" x2="35" y2="56" 
         :stroke="handcartState.posColor" 
-        :stroke-width="handcartState.strokeWidth + 1" 
+        :stroke-width="handcartState.bladeStrokeWidth" 
         stroke-linecap="round"
       />
       <line 
         v-else
         x1="35" y1="56" x2="47" y2="28" 
         :stroke="handcartState.posColor" 
-        :stroke-width="handcartState.strokeWidth + 1" 
+        :stroke-width="handcartState.bladeStrokeWidth" 
         stroke-linecap="round"
       />
 

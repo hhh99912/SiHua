@@ -78,6 +78,8 @@ import {
 } from 'lucide-vue-next';
 import { ScreenConfig, ScreenComponent } from '../types';
 import { detectPlatform, windowToggleFullscreen } from '../utils/platform';
+import { configuredIconName, isBaseConfigLoaded, fetchBaseConfig } from '../utils/cfgFileService';
+import BrandLogoIcon from './BrandLogoIcon.vue';
 
 interface Props {
   screen: ScreenConfig;
@@ -283,6 +285,7 @@ onMounted(() => {
       isFullscreen.value = isFull;
     });
   }
+  void fetchBaseConfig();
 });
 
 onBeforeUnmount(() => {
@@ -305,8 +308,9 @@ const activeDrawingStyle = computed(() => {
   if (props.selectedComponents && props.selectedComponents.length >= 1) {
     const c = props.selectedComponents[0];
     const st = c.style || {};
+    const isTextOrButton = c.type === 'draw-text' || c.type === 'ctrl-button' || c.category === 'buttons';
     return {
-      stroke: st.stroke || st.borderColor || props.drawingPreset?.stroke || '#00f2ff',
+      stroke: (isTextOrButton ? (st.textColor || st.color || st.stroke) : (st.stroke || st.borderColor)) || props.drawingPreset?.stroke || '#00f2ff',
       fill: st.fill || st.bgColor || props.drawingPreset?.fill || 'transparent',
       fillOpacity: st.fillOpacity !== undefined ? Number(st.fillOpacity) : (props.drawingPreset?.fillOpacity !== undefined ? Number(props.drawingPreset.fillOpacity) : 1),
       opacity: st.opacity !== undefined ? Number(st.opacity) : (props.drawingPreset?.opacity !== undefined ? Number(props.drawingPreset.opacity) : 1),
@@ -437,14 +441,23 @@ const standardPalette = [
     <div class="flex items-center justify-between h-11 prs-menu-container">
       <!-- Left: KND科能达 品牌标识与标准顶级菜单行 (文件/编辑/视图/格式/图元/数据/运行/帮助) -->
       <div class="flex items-center gap-3">
-        <!-- 品牌标识 (用户指定：(KND)科能达，红圈包裹更圆润) -->
-        <div class="flex items-center gap-2 pr-3 border-r border-[#cfc5b0] select-none shrink-0">
-          <div class="px-2 py-0.5 rounded-full bg-[#d81e06] text-white flex items-center justify-center font-bold text-xs shadow-2xs tracking-wide">
-            KND
-          </div>
-          <span class="text-[#d81e06] font-bold tracking-wide text-[17px]">
-            科能达
+        <!-- 品牌标识：cfg/base.json 配置 ICON_NAME(2~4汉字或8位以下英文) 时仅显示名称，默认显示 透明SVG + 科能达 -->
+        <div class="flex items-center justify-center h-7 gap-2 pr-3 border-r border-[#cfc5b0] select-none shrink-0">
+          <div v-if="!isBaseConfigLoaded" class="w-[82px] h-[26px] shrink-0" />
+          <span
+            v-else-if="configuredIconName"
+            class="inline-flex items-center justify-center h-[22px] text-[#d81e06] font-bold tracking-wide text-[17px] leading-none whitespace-nowrap"
+          >
+            {{ configuredIconName }}
           </span>
+          <template v-else>
+            <div class="inline-flex items-center justify-center w-[26px] h-[26px] shrink-0">
+              <BrandLogoIcon class="w-full h-full block" />
+            </div>
+            <span class="inline-flex items-center justify-center h-[22px] text-[#d81e06] font-bold tracking-wide text-[17px] leading-none">
+              科能达
+            </span>
+          </template>
         </div>
 
         <!-- 经典顶级下拉菜单列表 (删除英文后缀) -->
@@ -1234,17 +1247,17 @@ const standardPalette = [
               @change="handleStyleChange('strokeWidth', Number(($event.target as HTMLSelectElement).value))"
               class="bg-[#f8f5ee] hover:bg-[#f0ebe0] border border-[#cfc5b0] rounded px-2 py-0.5 text-[13px] text-slate-900 font-bold focus:outline-hidden cursor-pointer"
             >
-              <option :value="0.5">0.5px (极细)</option>
-              <option :value="1">1px (细线)</option>
+              <option :value="0.5">0.5px</option>
+              <option :value="1">1px</option>
               <option :value="1.5">1.5px</option>
-              <option :value="2">2px (标准)</option>
+              <option :value="2">2px</option>
               <option :value="2.5">2.5px</option>
-              <option :value="3">3px (加粗)</option>
-              <option :value="4">4px (母线)</option>
+              <option :value="3">3px</option>
+              <option :value="4">4px</option>
               <option :value="5">5px</option>
-              <option :value="6">6px (特粗)</option>
-              <option :value="8">8px (重型母线)</option>
-              <option :value="10">10px (特高压)</option>
+              <option :value="6">6px</option>
+              <option :value="8">8px</option>
+              <option :value="10">10px</option>
             </select>
           </div>
 

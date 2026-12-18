@@ -32,10 +32,12 @@ const apiBridge = {
   exitApp: () => ipcRenderer.invoke('scada:exit-app'),
   toggleStartMenu: () => ipcRenderer.invoke('scada:toggle-start-menu'),
   closeStartMenu: () => ipcRenderer.invoke('scada:close-start-menu'),
-  toggleUserMenu: () => ipcRenderer.invoke('scada:toggle-user-menu'),
+  toggleUserMenu: (anchor?: { anchorCenterX?: number; anchorLeft?: number; anchorRight?: number }) =>
+    ipcRenderer.invoke('scada:toggle-user-menu', safePojo(anchor)),
   closeUserMenu: () => ipcRenderer.invoke('scada:close-user-menu'),
   openLogin: () => ipcRenderer.invoke('scada:open-login'),
   closeLogin: () => ipcRenderer.invoke('scada:close-login'),
+  getCurrentUser: () => ipcRenderer.invoke('scada:get-current-user'),
   userLoggedIn: (user: any) => ipcRenderer.invoke('scada:user-logged-in', safePojo(user)),
   onUserUpdated: (callback: (user: any) => void) => {
     const handler = (_e: any, user: any) => callback(user);
@@ -72,6 +74,10 @@ const apiBridge = {
     saveAll: (screens: any) => ipcRenderer.invoke('screens:save-all', safePojo(screens)),
     saveOne: (payload: { screen?: any; screenJson?: string; oldName?: string }) => 
       ipcRenderer.invoke('screens:save-one', safePojo(payload)),
+    rename: (payload: { oldName: string; newName: string; screenId?: string }) =>
+      ipcRenderer.invoke('screens:rename', safePojo(payload)),
+    notifyUpdated: (info?: { screenId?: string; screenName?: string }) =>
+      ipcRenderer.invoke('screens:notify-updated', safePojo(info)),
     deleteOne: (name: string) => ipcRenderer.invoke('screens:delete-one', String(name)),
     getConfig: () => ipcRenderer.invoke('screens:get-config'),
     getIndexScreen: () => ipcRenderer.invoke('screens:get-index-screen'),
@@ -105,7 +111,16 @@ const apiBridge = {
   },
   scada: {
     getConfigFile: () => ipcRenderer.invoke('scada:get-config-file'),
-    saveConfigFile: (payload: any) => ipcRenderer.invoke('scada:save-config-file', safePojo(payload))
+    saveConfigFile: (payload: any) => ipcRenderer.invoke('scada:save-config-file', safePojo(payload)),
+    getUsers: () => ipcRenderer.invoke('scada:get-users'),
+    setUsers: (users: any[]) => ipcRenderer.invoke('scada:set-users', safePojo(users)),
+    onUsersUpdated: (callback: (users: any[]) => void) => {
+      const handler = (_e: any, users: any[]) => callback(users);
+      ipcRenderer.on('scada:users-updated', handler);
+      return () => {
+        ipcRenderer.removeListener('scada:users-updated', handler);
+      };
+    }
   },
   cfg: {
     getBaseConfig: () => ipcRenderer.invoke('cfg:get-base'),
@@ -140,6 +155,31 @@ const apiBridge = {
     getStatus: () => ipcRenderer.invoke('diagnostics:get-status'),
     openLogsDir: () => ipcRenderer.invoke('diagnostics:open-logs-dir'),
     readReport: () => ipcRenderer.invoke('diagnostics:read-report')
+  },
+  printer: {
+    list: () => ipcRenderer.invoke('printer:list'),
+    print: (options?: {
+      deviceName?: string;
+      silent?: boolean;
+      landscape?: boolean;
+      printBackground?: boolean;
+      pageSize?: 'A4' | 'A3' | 'Letter';
+      copies?: number;
+      pageRanges?: Array<{ from: number; to: number }>;
+      htmlContent?: string;
+    }) => ipcRenderer.invoke('printer:print', safePojo(options || {}))
+  },
+  audio: {
+    getMute: () => ipcRenderer.invoke('audio:get-mute'),
+    setMute: (muted: boolean) => ipcRenderer.invoke('audio:set-mute', Boolean(muted)),
+    toggleMute: () => ipcRenderer.invoke('audio:toggle-mute'),
+    onAudioUpdated: (callback: (info: { muted: boolean; method?: string; success?: boolean }) => void) => {
+      const handler = (_e: any, info: any) => callback(info);
+      ipcRenderer.on('scada:audio-updated', handler);
+      return () => {
+        ipcRenderer.removeListener('scada:audio-updated', handler);
+      };
+    }
   }
 };
 

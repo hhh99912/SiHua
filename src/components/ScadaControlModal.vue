@@ -25,6 +25,7 @@ import {
   YT_OPER_OPTIONS,
   findScadaPointDef
 } from '../utils/scadaClient';
+import { currentUser, isLoggedIn } from '../utils/auth';
 
 interface Props {
   visible: boolean;
@@ -66,7 +67,9 @@ const targetYtVal = ref<number>(20.0);
 const oldYtVal = ref<number>(9.0);
 const controlMode = ref<'prev-exec' | 'direct'>('prev-exec'); // 标准预置-执行 vs 直接执行
 const timeoutSeconds = ref<number>(10); // 超时时间 (秒)
-const operatorName = ref<string>('值班调度员 (SCADA_OP_01)');
+const operatorName = computed<string>(() =>
+  isLoggedIn.value ? (currentUser.value.userName || currentUser.value.name) : '未登录'
+);
 
 // Execution & Verification State
 const executionState = ref<'idle' | 'executing' | 'success' | 'failed' | 'timeout'>('idle');
@@ -232,6 +235,7 @@ const handleExecuteControl = async () => {
     ytOper: selectedYtOper.value,
     ytVal: targetYtVal.value,
     ytOldVal: oldYtVal.value,
+    operator: isLoggedIn.value ? (currentUser.value.userName || currentUser.value.username) : '',
     targetVerificationPointId: selectedVerificationPointId.value || undefined,
     targetVerificationType: activeTab.value === 'yk' ? 'yx' : 'yc',
     verificationTimeoutMs: timeoutSeconds.value * 1000,

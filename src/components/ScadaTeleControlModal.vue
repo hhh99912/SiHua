@@ -18,6 +18,13 @@ import {
   executeClosedLoopControl,
   findScadaPointDef
 } from '../utils/scadaClient';
+import {
+  currentUser,
+  isLoggedIn,
+  teleControlUsers,
+  isUsersLoading,
+  ensureScadaUsersLoaded
+} from '../utils/auth';
 
 interface Props {
   visible: boolean;
@@ -100,21 +107,49 @@ const selectedOperation = ref<number>(1);
 // Associated Verification Point
 const boundVerificationYxId = ref<number | null>(null);
 
-// ---------------- 3. 双人身份核验 ----------------
-const virtualUsers = [
-  { id: '111', name: '111' },
-  { id: '222', name: '222' },
-  { id: 'zzz', name: 'zzz' }
-];
-const operatorUser = ref<string>('111');
+// ---------------- 3. 双人身份核验（依据 USER_PRIVILEGE 过滤具备遥控权限的真实用户，显示 USER_NAME） ----------------
+const controlUsers = computed(() => teleControlUsers.value);
+const operatorUser = ref<string>('');
 const operatorPassword = ref<string>('');
 const isOperVerified = ref<boolean>(false);
 
-const supervisorUser = ref<string>('222');
+const supervisorUser = ref<string>('');
 const supervisorPassword = ref<string>('');
 const isMonVerified = ref<boolean>(false);
 
 const authErrorMessage = ref<string>('');
+
+const syncDefaultControlUsers = () => {
+  const list = controlUsers.value;
+  if (list.length === 0) {
+    operatorUser.value = '';
+    supervisorUser.value = '';
+    return;
+  }
+
+  const getOptionVal = (u: { userName?: string; username: string }) => u.userName || u.username;
+  if (!operatorUser.value || !list.some((u) => getOptionVal(u) === operatorUser.value)) {
+    const loggedKey = currentUser.value?.userName || currentUser.value?.username || '';
+    const loggedMatch =
+      isLoggedIn.value && loggedKey
+        ? list.find((u) => getOptionVal(u) === loggedKey)
+        : undefined;
+    operatorUser.value = loggedMatch ? getOptionVal(loggedMatch) : getOptionVal(list[0]);
+  }
+
+  if (
+    !supervisorUser.value ||
+    !list.some((u) => getOptionVal(u) === supervisorUser.value) ||
+    supervisorUser.value === operatorUser.value
+  ) {
+    const other = list.find((u) => getOptionVal(u) !== operatorUser.value);
+    supervisorUser.value = other ? getOptionVal(other) : getOptionVal(list[0]);
+  }
+};
+
+watch(controlUsers, () => {
+  syncDefaultControlUsers();
+}, { immediate: true });
 
 // ---------------- 4. 执行状态与 30s 倒计时 ----------------
 // 0: 初始, 1: 预置成功, 2: 执行中, 3: 成功, 4: 失败/超时
@@ -191,7 +226,12 @@ const currentLiveStateText = computed<string>(() => {
 
 // ---------------- Dual-Person Handlers ----------------
 const handleVerifyOperator = () => {
-  if (isSupervisedYk.value && operatorUser.value === supervisorUser.value) {
+  if (controlUsers.value.length === 0 || !operatorUser.value) {
+    authErrorMessage.value = '当前无具备遥控权限的操作员，请检查用户权限或服务连接！';
+    isOperVerified.value = false;
+    return;
+  }
+  if (isSupervisedYk.value && controlUsers.value.length > 1 && operatorUser.value === supervisorUser.value) {
     authErrorMessage.value = '操作人与监护人不能为同一用户！请重新选择。';
     isOperVerified.value = false;
     return;
@@ -204,7 +244,12 @@ const handleVerifyOperator = () => {
 };
 
 const handleVerifySupervisor = () => {
-  if (operatorUser.value === supervisorUser.value) {
+  if (controlUsers.value.length === 0 || !supervisorUser.value) {
+    authErrorMessage.value = '当前无具备遥控权限的监护人，请检查用户权限或服务连接！';
+    isMonVerified.value = false;
+    return;
+  }
+  if (controlUsers.value.length > 1 && operatorUser.value === supervisorUser.value) {
     authErrorMessage.value = '监护人与操作人不能为同一用户！请重新选择。';
     isMonVerified.value = false;
     return;
@@ -236,7 +281,7 @@ const handlePrevProc = async () => {
       : '请先完成操作人的身份核验！';
     return;
   }
-  if (isSupervisedYk.value && operatorUser.value === supervisorUser.value) {
+  if (isSupervisedYk.value && controlUsers.value.length > 1 && operatorUser.value === supervisorUser.value) {
     authErrorMessage.value = '操作人与监护人不能为同一用户！';
     return;
   }
@@ -270,8 +315,8 @@ const handlePrevProc = async () => {
 
     if (res.success) {
       prevSentAtMs = Date.now();
-      // 预置和执行之间至少间隔 3 秒，让预置状态充分稳定并保持转圈等待
-      for (let sec = 3; sec >= 1; sec--) {
+      // 预置和执行之间至少间隔 1 秒，让预置状态充分稳定并保持转圈等待
+      for (let sec = 1; sec >= 1; sec--) {
         if (prevWaitAborted) return;
         prevWaitSeconds.value = sec;
         executionStatusMsg.value = `遥控预置指令已响应，正在保持预置校核 (${sec}s)...`;
@@ -312,10 +357,10 @@ const handleExecProc = async () => {
   remainingTime.value = 30;
   executionStatusMsg.value = '遥控执行指令已下发，正在进行闭环返校校验...';
 
-  // 兜底保证预置与执行请求发送间隔 >= 3000ms
-  const elapsedSincePrev = prevSentAtMs > 0 ? Date.now() - prevSentAtMs : 3000;
-  if (elapsedSincePrev < 3000) {
-    await new Promise(resolve => setTimeout(resolve, 3000 - elapsedSincePrev));
+  // 兜底保证预置与执行请求发送间隔 >= 1000ms
+  const elapsedSincePrev = prevSentAtMs > 0 ? Date.now() - prevSentAtMs : 1000;
+  if (elapsedSincePrev < 1000) {
+    await new Promise(resolve => setTimeout(resolve, 1000 - elapsedSincePrev));
   }
 
   if (timerHandle) clearInterval(timerHandle);
@@ -334,6 +379,7 @@ const handleExecProc = async () => {
     ykState: targetState,
     operator: operName,
     monitor: monName,
+    prevExecDelayMs: 1000,
     targetVerificationPointId: verifId ? Number(verifId) : undefined,
     targetVerificationType: 'yx',
     verificationTimeoutMs: 30000,
@@ -365,8 +411,8 @@ const initFromProps = () => {
   prevWaitSeconds.value = 0;
   prevSentAtMs = 0;
   execState.value = 0;
-  operatorUser.value = '111';
-  supervisorUser.value = '222';
+  operatorUser.value = '';
+  supervisorUser.value = '';
   operatorPassword.value = '';
   supervisorPassword.value = '';
   isOperVerified.value = false;
@@ -375,6 +421,11 @@ const initFromProps = () => {
   isWaitingResponse.value = false;
   executionStatusMsg.value = '';
   remainingTime.value = 30;
+
+  if (controlUsers.value.length === 0) {
+    ensureScadaUsersLoaded();
+  }
+  syncDefaultControlUsers();
 
   if (props.initialState !== undefined) {
     selectedOperation.value = props.initialState;
@@ -477,7 +528,7 @@ onBeforeUnmount(() => {
     v-if="visible"
     id="scada-telecontrol-dialog"
     class="fixed inset-0 z-[999999] bg-black/40 select-none font-sans"
-    style="font-family: var(--scada-font-family); -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision;"
+    style="font-family: var(--scada-font-family); -webkit-font-smoothing: subpixel-antialiased; text-rendering: auto;"
   >
     <!-- Main Industrial DO Dialog (米白工控风格，纯黑高对比字体，支持拖拽) -->
     <div
@@ -495,7 +546,7 @@ onBeforeUnmount(() => {
       >
         <div class="flex items-center gap-2">
           <div class="w-3 h-3 bg-rose-600"></div>
-          <span class="text-sm font-bold text-black tracking-wide">
+          <span class="text-sm font-semibold text-black tracking-wide">
             遥控操作
           </span>
         </div>
@@ -513,24 +564,24 @@ onBeforeUnmount(() => {
         <!-- 1. 遥控对象 -->
         <div class="border border-[#c4baa4] p-3 bg-[#f5f1e8] flex flex-col justify-between">
           <div>
-            <div class="text-black font-bold text-xs pb-1.5 mb-2.5 border-b border-[#cfc5b0]">
+            <div class="text-black font-semibold text-xs pb-1.5 mb-2.5 border-b border-[#cfc5b0]">
               <span>遥控对象</span>
             </div>
 
             <div class="space-y-2.5">
               <!-- Substation & Device -->
               <div>
-                <label class="text-xs font-bold text-slate-700 block mb-1">厂站与设备:</label>
-                <div class="bg-white border border-[#c4baa4] px-2.5 py-1.5 text-black font-medium text-xs truncate">
+                <label class="text-xs font-normal text-slate-800 block mb-1">厂站与设备:</label>
+                <div class="bg-white border border-[#c4baa4] px-2.5 py-1.5 text-black font-normal text-xs truncate">
                   {{ currentFacility?.fac_name || currentFacility?.name }} · {{ currentDevice?.dev_name || currentDevice?.name }}
                 </div>
               </div>
 
               <!-- Switch Live State -->
               <div>
-                <label class="text-xs font-bold text-slate-700 block mb-1">当前遥信状态:</label>
+                <label class="text-xs font-normal text-slate-800 block mb-1">当前遥信状态:</label>
                 <div
-                  class="flex items-center justify-between bg-white border px-2.5 py-1.5 font-bold text-xs"
+                  class="flex items-center justify-between bg-white border px-2.5 py-1.5 font-medium text-xs"
                   :class="currentLiveStateText.includes('合') ? 'border-rose-400 text-rose-700' : 'border-emerald-500 text-emerald-700'"
                 >
                   <span>{{ currentLiveStateText }}</span>
@@ -543,12 +594,12 @@ onBeforeUnmount(() => {
 
               <!-- Operation Choice (合 / 分) -->
               <div>
-                <label class="text-xs font-bold text-slate-700 block mb-1">操作选择:</label>
+                <label class="text-xs font-normal text-slate-800 block mb-1">操作选择:</label>
                 <div class="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     :disabled="isWaitingResponse"
-                    class="py-2 px-3 font-bold text-xs transition-colors flex items-center justify-center border cursor-pointer disabled:opacity-60"
+                    class="py-2 px-3 font-medium text-xs transition-colors flex items-center justify-center border cursor-pointer disabled:opacity-60"
                     :class="selectedOperation === 1 ? 'bg-rose-700 border-rose-800 text-white shadow-xs' : 'bg-white border-[#c4baa4] text-slate-800 hover:bg-[#e8e2d4]'"
                     @click="selectedOperation = 1; execState = 0;"
                   >
@@ -558,7 +609,7 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     :disabled="isWaitingResponse"
-                    class="py-2 px-3 font-bold text-xs transition-colors flex items-center justify-center border cursor-pointer disabled:opacity-60"
+                    class="py-2 px-3 font-medium text-xs transition-colors flex items-center justify-center border cursor-pointer disabled:opacity-60"
                     :class="selectedOperation === 0 ? 'bg-emerald-700 border-emerald-800 text-white shadow-xs' : 'bg-white border-[#c4baa4] text-slate-800 hover:bg-[#e8e2d4]'"
                     @click="selectedOperation = 0; execState = 0;"
                   >
@@ -569,10 +620,10 @@ onBeforeUnmount(() => {
 
               <!-- YK Point ID & Alias -->
               <div>
-                <label class="text-xs font-bold text-slate-700 block mb-1">遥控测点:</label>
+                <label class="text-xs font-normal text-slate-800 block mb-1">遥控测点:</label>
                 <div class="bg-white border border-[#c4baa4] px-2.5 py-1.5 text-black text-xs font-mono">
-                  <span class="text-sky-800 font-bold">[{{ selectedYkId || activeYkPoint?.id || '未指定' }}]</span>
-                  <span class="ml-1 text-black font-medium">{{ activeYkPoint?.name || '遥控测点' }}</span>
+                  <span class="text-sky-800 font-medium">[{{ selectedYkId || activeYkPoint?.id || '未指定' }}]</span>
+                  <span class="ml-1 text-black font-normal">{{ activeYkPoint?.name || '遥控测点' }}</span>
                 </div>
               </div>
             </div>
@@ -582,7 +633,7 @@ onBeforeUnmount(() => {
         <!-- 2. 双人身份核验 -->
         <div class="border border-[#c4baa4] p-3 bg-[#f5f1e8] flex flex-col justify-between">
           <div>
-            <div class="text-black font-bold text-xs pb-1.5 mb-2.5 border-b border-[#cfc5b0]">
+            <div class="text-black font-semibold text-xs pb-1.5 mb-2.5 border-b border-[#cfc5b0]">
               <span>身份核验</span>
             </div>
 
@@ -590,12 +641,12 @@ onBeforeUnmount(() => {
               <!-- 1. Operator Selection with Password Input -->
               <div class="p-2 bg-white border border-[#c4baa4] space-y-1.5">
                 <div class="flex items-center justify-between">
-                  <label class="text-xs font-bold text-slate-800 flex items-center gap-1">
+                  <label class="text-xs font-medium text-slate-800 flex items-center gap-1">
                     <UserCheck class="w-3.5 h-3.5 text-sky-700" />
                     <span>操作人</span>
                   </label>
                   <span
-                    class="text-[11px] font-bold px-1.5 py-0.2 border"
+                    class="text-[11px] font-medium px-1.5 py-0.2 border"
                     :class="isOperVerified ? 'bg-emerald-50 text-emerald-700 border-emerald-500' : 'bg-amber-50 text-amber-700 border-amber-500'"
                   >
                     {{ isOperVerified ? '已核验' : '待核验' }}
@@ -605,11 +656,15 @@ onBeforeUnmount(() => {
                 <div class="flex items-center gap-1.5">
                   <select
                     v-model="operatorUser"
-                    class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono focus:outline-hidden focus:border-sky-600 cursor-pointer"
+                    :disabled="controlUsers.length === 0"
+                    class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono font-normal focus:outline-hidden focus:border-sky-600 cursor-pointer disabled:bg-slate-100 disabled:cursor-not-allowed"
                     @change="handleOperatorChange"
                   >
-                    <option v-for="u in virtualUsers" :key="u.id" :value="u.id">
-                      {{ u.name }}
+                    <option v-if="controlUsers.length === 0" value="" disabled>
+                      {{ isUsersLoading ? '加载中...' : '无遥控权限用户' }}
+                    </option>
+                    <option v-for="u in controlUsers" :key="u.id" :value="u.userName || u.username">
+                      {{ u.userName || u.userAlias }}
                     </option>
                   </select>
 
@@ -617,14 +672,14 @@ onBeforeUnmount(() => {
                     v-model="operatorPassword"
                     type="password"
                     placeholder="请输入口令"
-                    class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono focus:outline-hidden focus:border-sky-600"
+                    class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono font-normal focus:outline-hidden focus:border-sky-600"
                     @keyup.enter="handleVerifyOperator"
                   />
                 </div>
 
                 <button
                   type="button"
-                  class="w-full py-1 text-xs font-bold transition-all flex items-center justify-center gap-1 border cursor-pointer"
+                  class="w-full py-1 text-xs font-medium transition-all flex items-center justify-center gap-1 border cursor-pointer"
                   :class="isOperVerified ? 'bg-[#dfd7c5] hover:bg-[#d0c6b0] border-[#b8ad96] text-black' : 'bg-sky-700 hover:bg-sky-600 border-sky-800 text-white'"
                   @click="handleVerifyOperator"
                 >
@@ -636,12 +691,12 @@ onBeforeUnmount(() => {
               <!-- 2. Supervisor Selection with Password Input -->
               <div class="p-2 bg-white border border-[#c4baa4] space-y-1.5" :class="{ 'opacity-65': !isSupervisedYk }">
                 <div class="flex items-center justify-between">
-                  <label class="text-xs font-bold text-slate-800 flex items-center gap-1">
+                  <label class="text-xs font-medium text-slate-800 flex items-center gap-1">
                     <KeyRound class="w-3.5 h-3.5 text-indigo-700" />
                     <span>监护人</span>
                   </label>
                   <span
-                    class="text-[11px] font-bold px-1.5 py-0.2 border"
+                    class="text-[11px] font-medium px-1.5 py-0.2 border"
                     :class="!isSupervisedYk
                       ? 'bg-slate-100 text-slate-600 border-slate-300'
                       : (isMonVerified ? 'bg-emerald-50 text-emerald-700 border-emerald-500' : 'bg-amber-50 text-amber-700 border-amber-500')"
@@ -653,11 +708,15 @@ onBeforeUnmount(() => {
                 <div v-if="isSupervisedYk" class="flex items-center gap-1.5">
                   <select
                     v-model="supervisorUser"
-                    class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono focus:outline-hidden focus:border-sky-600 cursor-pointer"
+                    :disabled="controlUsers.length === 0"
+                    class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono font-normal focus:outline-hidden focus:border-sky-600 cursor-pointer disabled:bg-slate-100 disabled:cursor-not-allowed"
                     @change="handleSupervisorChange"
                   >
-                    <option v-for="u in virtualUsers" :key="u.id" :value="u.id">
-                      {{ u.name }}
+                    <option v-if="controlUsers.length === 0" value="" disabled>
+                      {{ isUsersLoading ? '加载中...' : '无遥控权限用户' }}
+                    </option>
+                    <option v-for="u in controlUsers" :key="u.id" :value="u.userName || u.username">
+                      {{ u.userName || u.userAlias }}
                     </option>
                   </select>
 
@@ -665,7 +724,7 @@ onBeforeUnmount(() => {
                     v-model="supervisorPassword"
                     type="password"
                     placeholder="请输入口令"
-                    class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono focus:outline-hidden focus:border-sky-600"
+                    class="w-1/2 bg-[#fcfbf8] border border-[#c4baa4] px-2 py-1 text-xs text-black font-mono font-normal focus:outline-hidden focus:border-sky-600"
                     @keyup.enter="handleVerifySupervisor"
                   />
                 </div>
@@ -673,14 +732,14 @@ onBeforeUnmount(() => {
                 <button
                   v-if="isSupervisedYk"
                   type="button"
-                  class="w-full py-1 text-xs font-bold transition-all flex items-center justify-center gap-1 border cursor-pointer"
+                  class="w-full py-1 text-xs font-medium transition-all flex items-center justify-center gap-1 border cursor-pointer"
                   :class="isMonVerified ? 'bg-[#dfd7c5] hover:bg-[#d0c6b0] border-[#b8ad96] text-black' : 'bg-indigo-700 hover:bg-indigo-600 border-indigo-800 text-white'"
                   @click="handleVerifySupervisor"
                 >
                   <Check class="w-3.5 h-3.5" />
                   <span>{{ isMonVerified ? '重新核验' : '核验监护人' }}</span>
                 </button>
-                <div v-else class="text-[11px] text-slate-500 py-1">
+                <div v-else class="text-[11px] text-slate-600 py-1">
                   当前测点为{{ activeYkPoint?.type_name || '无监护遥控' }}，无需监护人验证
                 </div>
               </div>
@@ -691,7 +750,7 @@ onBeforeUnmount(() => {
 
               <!-- Bound Verification Point -->
               <div class="pt-1.5 border-t border-[#cfc5b0]">
-                <label class="text-xs font-bold text-slate-700 block mb-1">
+                <label class="text-xs font-normal text-slate-800 block mb-1">
                   返校遥信点:
                 </label>
                 <div class="p-2 bg-white border border-[#c4baa4]">
@@ -699,11 +758,11 @@ onBeforeUnmount(() => {
                     <div class="text-slate-600 font-sans text-[11px]">
                       {{ boundVerificationPointDef.facility?.fac_name || boundVerificationPointDef.facility?.name }} · {{ boundVerificationPointDef.device?.dev_name || boundVerificationPointDef.device?.name }}
                     </div>
-                    <div class="text-black font-bold">
+                    <div class="text-black font-medium">
                       [YX_{{ boundVerificationPointDef.point.id }}] {{ boundVerificationPointDef.point.name }}
                     </div>
                   </div>
-                  <div v-else-if="boundVerificationYxId" class="text-xs font-mono text-black font-bold">
+                  <div v-else-if="boundVerificationYxId" class="text-xs font-mono text-black font-medium">
                     [YX_{{ boundVerificationYxId }}] 闭环返校点
                   </div>
                   <div v-else class="text-xs text-slate-500 font-sans">
@@ -718,7 +777,7 @@ onBeforeUnmount(() => {
         <!-- 3. 操作执行与返校校验 -->
         <div class="border border-[#c4baa4] p-3 bg-[#f5f1e8] flex flex-col justify-between">
           <div>
-            <div class="text-black font-bold text-xs pb-1.5 mb-2.5 border-b border-[#cfc5b0]">
+            <div class="text-black font-semibold text-xs pb-1.5 mb-2.5 border-b border-[#cfc5b0]">
               <span>操作执行</span>
             </div>
 
@@ -727,7 +786,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :disabled="!isOperVerified || (isSupervisedYk && !isMonVerified) || execState >= 1 || isWaitingResponse"
-                class="w-full py-2 px-3 font-bold text-xs flex items-center justify-center gap-1.5 border transition-colors cursor-pointer"
+                class="w-full py-2 px-3 font-medium text-xs flex items-center justify-center gap-1.5 border transition-colors cursor-pointer"
                 :class="(!isOperVerified || (isSupervisedYk && !isMonVerified) || execState >= 1)
                   ? 'opacity-60 bg-[#ded5bf] border-[#c4baa4] text-slate-600 cursor-not-allowed'
                   : 'bg-blue-700 hover:bg-blue-600 border-blue-800 text-white'"
@@ -750,7 +809,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :disabled="execState !== 1 || isWaitingResponse"
-                class="w-full py-2.5 px-3 font-bold text-sm flex items-center justify-center gap-1.5 border transition-colors cursor-pointer"
+                class="w-full py-2.5 px-3 font-semibold text-sm flex items-center justify-center gap-1.5 border transition-colors cursor-pointer"
                 :class="execState !== 1
                   ? 'opacity-50 bg-[#ded5bf] border-[#c4baa4] text-slate-600 cursor-not-allowed'
                   : 'bg-rose-700 hover:bg-rose-600 border-rose-800 text-white'"
@@ -767,13 +826,13 @@ onBeforeUnmount(() => {
           <div v-if="remainingTime < 30 || prevWaitSeconds > 0 || isWaitingResponse || execState > 0" class="mt-3 p-2 bg-white border border-[#c4baa4] text-center">
             <div v-if="isWaitingResponse && execState === 0 && prevWaitSeconds > 0" class="mb-1">
               <span class="text-xs text-slate-600 block mb-0.5">预置稳态等待倒计时:</span>
-              <span class="text-xl font-mono font-bold text-blue-700 tracking-wider">
+              <span class="text-xl font-mono font-semibold text-blue-700 tracking-wider">
                 {{ prevWaitSeconds }}s
               </span>
             </div>
             <div v-else-if="(isWaitingResponse && execState === 2) || execState === 2" class="mb-1">
               <span class="text-xs text-slate-600 block mb-0.5">变位校验倒计时:</span>
-              <span class="text-xl font-mono font-bold text-black tracking-wider">
+              <span class="text-xl font-mono font-semibold text-black tracking-wider">
                 {{ remainingTime }}s
               </span>
             </div>
@@ -781,7 +840,7 @@ onBeforeUnmount(() => {
             <div
               v-if="executionStatusMsg"
               class="text-xs font-mono leading-relaxed"
-              :class="execState === 3 ? 'text-emerald-700 font-bold' : (execState === 4 ? 'text-rose-700 font-bold' : 'text-slate-800')"
+              :class="execState === 3 ? 'text-emerald-700 font-medium' : (execState === 4 ? 'text-rose-700 font-medium' : 'text-slate-800')"
             >
               {{ executionStatusMsg }}
             </div>

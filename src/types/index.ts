@@ -538,6 +538,7 @@ export interface DataFieldMapping {
 
 export interface ComponentAction {
   type: 'none' | 'jump-screen' | 'tele-control' | 'tele-regulation' | 'open-modal' | 'external-link' | 'dispatch-command';
+  targetScreenName?: string;
   targetScreenId?: string;
   deviceId?: string;
   pointId?: string | number;
@@ -708,9 +709,21 @@ export interface HistorySnapshot {
 
 export type UserRole = 'system_admin' | 'viewer';
 
+export interface ScadaUserItem {
+  user_id: number;
+  user_name: string;
+  user_alias: string;
+  user_privilege: string;
+}
+
 export interface UserProfile {
   id: string;
+  userId?: number;
   username: string;
+  userName?: string;
+  userAlias?: string;
+  userPrivilege?: string;
+  canControl?: boolean;
   name: string;
   role: UserRole;
   roleName: string;

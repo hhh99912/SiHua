@@ -138,7 +138,7 @@ onMounted(() => {
 });
 
 watch(
-  () => [props.component, props.datasets],
+  () => [props.component, props.datasets?.length, props.component?.data?.datasetId],
   () => {
     renderChart();
   },

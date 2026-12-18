@@ -1,20 +1,46 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { ScreenComponent } from '../../types';
+import {
+  getPixelScale,
+  getAlignedOrthogonalStroke,
+  snapOrthogonalAxis
+} from '../../utils/pixelAlign';
 
 interface Props {
   component: ScreenComponent;
+  previewMode?: boolean;
+  canvasScale?: number;
+  previewZoom?: number;
+  originX?: number;
+  originY?: number;
 }
 
-const props = defineProps<Props>();
+const props = withDefaults(defineProps<Props>(), {
+  previewMode: false,
+  canvasScale: 1,
+  previewZoom: 1,
+  originX: 0,
+  originY: 0
+});
 
 const type = computed(() => props.component.type || 'draw-rect');
-const width = computed(() => Math.max(4, Math.round(props.component.width || 100)));
-const height = computed(() => Math.max(4, Math.round(props.component.height || 100)));
+const width = computed(() => Math.max(1, Number(props.component.width) || 100));
+const height = computed(() => Math.max(1, Number(props.component.height) || 100));
 const style = computed(() => props.component.style || {});
 
+const effectiveZoom = computed(() => {
+  const c = Number(props.canvasScale);
+  const p = Number(props.previewZoom);
+  const z = Number.isFinite(c) && Math.abs(c - 1) > 0.002
+    ? c
+    : (props.previewMode && Number.isFinite(p) && p > 0 ? p : c);
+  return Number.isFinite(z) && z > 0 ? z : 1;
+});
+const pixelScale = computed(() => getPixelScale(effectiveZoom.value));
+
 const stroke = computed(() => style.value.stroke || '#00f2ff');
-const strokeWidth = computed(() => style.value.strokeWidth !== undefined ? style.value.strokeWidth : 2);
+const strokeWidth = computed(() => style.value.strokeWidth !== undefined ? Number(style.value.strokeWidth) : 2);
 const fill = computed(() => style.value.fill || '#00f2ff');
 const fillOpacity = computed(() => {
   if (style.value.fillOpacity !== undefined) return Math.max(0, Math.min(1, Number(style.value.fillOpacity)));
@@ -22,6 +48,52 @@ const fillOpacity = computed(() => {
   return 1;
 });
 const borderRadius = computed(() => style.value.borderRadius ?? 6);
+const gradientId = computed(() => `custom-grad-${String(props.component.id || 'default').replace(/[^a-zA-Z0-9_-]/g, '_')}`);
+
+const hasVisibleStroke = computed(() => {
+  const s = String(stroke.value || '').trim().toLowerCase();
+  return strokeWidth.value > 0 && s !== '' && s !== 'transparent' && s !== 'none';
+});
+
+const rectGeom = computed(() => {
+  const w = width.value;
+  const h = height.value;
+  const isRoundedType = type.value === 'draw-rounded-rect';
+  const rawR = isRoundedType
+    ? Math.max(0, Number(style.value.borderRadius ?? 8) || 0)
+    : Math.max(0, Number(style.value.borderRadius ?? 0) || 0);
+
+  if (!hasVisibleStroke.value) {
+    const r = Math.min(rawR, w / 2, h / 2);
+    return { x: 0, y: 0, w, h, rx: r, sw: 0 };
+  }
+
+  const scale = pixelScale.value;
+  const { devicePx, svgStrokeWidth } = getAlignedOrthogonalStroke(strokeWidth.value, scale);
+  const half = svgStrokeWidth / 2;
+  const rotNorm = Math.abs(Number(props.component.rotation || 0)) % 360;
+  const isUnrotated = rotNorm <= 0.5 || Math.abs(rotNorm - 360) <= 0.5;
+
+  let x = half;
+  let y = half;
+  let right = Math.max(half + 0.5, w - half);
+  let bottom = Math.max(half + 0.5, h - half);
+
+  if (isUnrotated) {
+    const ox = Number(props.originX) || 0;
+    const oy = Number(props.originY) || 0;
+    x = snapOrthogonalAxis(half, ox, devicePx, scale);
+    y = snapOrthogonalAxis(half, oy, devicePx, scale);
+    right = snapOrthogonalAxis(Math.max(half, w - half), ox, devicePx, scale);
+    bottom = snapOrthogonalAxis(Math.max(half, h - half), oy, devicePx, scale);
+  }
+
+  const rw = Math.max(0.5, Math.round((right - x) * 1000) / 1000);
+  const rh = Math.max(0.5, Math.round((bottom - y) * 1000) / 1000);
+  const r = Math.min(rawR, rw / 2, rh / 2);
+
+  return { x, y, w: rw, h: rh, rx: r, sw: svgStrokeWidth };
+});
 
 const applyColorOpacity = (color: string, op: number): string => {
   if (!color || color === 'transparent' || color === 'none') return 'transparent';
@@ -134,15 +206,18 @@ const textLetterSpacing = computed(() => {
   return style.value.letterSpacing !== undefined ? `${style.value.letterSpacing}px` : 'normal';
 });
 
+const textPadX = computed(() => (width.value < 28 ? 0 : (width.value < 40 ? 1 : 2)));
+const textPadY = computed(() => (height.value < 22 ? 0 : (height.value < 30 ? 1 : 2)));
+
 const textLineHeight = computed(() => {
-  return style.value.lineHeight || 1.3;
+  if (style.value.lineHeight) return style.value.lineHeight;
+  return height.value < textFontSize.value * 1.4 ? 1.05 : 1.3;
 });
 
 // Helper calculations only when non-rectangular vector shape is active
 const pad = computed(() => Math.max(1, Math.ceil(strokeWidth.value / 2)));
 const innerW = computed(() => Math.max(1, width.value - pad.value * 2));
 const innerH = computed(() => Math.max(1, height.value - pad.value * 2));
-const circleRadius = computed(() => Math.max(1, Math.min(innerW.value, innerH.value) / 2));
 
 // Helper to compute polygon points for regular N-gon
 const getRegularPolygonPoints = (sides: number) => {
@@ -158,7 +233,7 @@ const getRegularPolygonPoints = (sides: number) => {
     const angle = -Math.PI / 2 + (i * 2 * Math.PI) / sides;
     const x = cx + rx * Math.cos(angle);
     const y = cy + ry * Math.sin(angle);
-    pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    pts.push(`${x.toFixed(2)},${y.toFixed(2)}`);
   }
   return pts.join(' ');
 };
@@ -184,7 +259,7 @@ const getStarPoints = (pointsCount: number, innerRatio: number) => {
     const ry = isOuter ? ryOuter : ryInner;
     const x = cx + rx * Math.cos(angle);
     const y = cy + ry * Math.sin(angle);
-    pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    pts.push(`${x.toFixed(2)},${y.toFixed(2)}`);
   }
   return pts.join(' ');
 };
@@ -281,43 +356,15 @@ const cylPaths = computed(() => {
 
 <template>
   <div 
-    class="w-full h-full relative select-none flex items-center justify-center pointer-events-none transform-gpu"
+    class="w-full h-full relative select-none flex items-center justify-center pointer-events-none"
     :class="{ 'overflow-hidden': isTextType, 'overflow-visible': !isTextType }"
     :style="{ 
       contain: isTextType ? 'layout style' : 'none'
     }"
   >
-    <!-- 1. FAST PATH: Standard Rectangle & Square (Zero SVG Overhead, Pure Hardware-Accelerated CSS Box) -->
+    <!-- 1. Static Text (Zero SVG clipping, subpixel crisp typography, flex layout, background) -->
     <div
-      v-if="(type === 'draw-rect' || type === 'draw-square') && !style.gradient"
-      class="w-full h-full box-border"
-      :style="{
-        backgroundColor: effectiveBgColor,
-        borderStyle: strokeWidth > 0 && stroke && stroke !== 'transparent' ? (style.lineStyle || 'solid') : 'none',
-        borderColor: stroke || 'transparent',
-        borderWidth: `${strokeWidth}px`,
-        borderRadius: style.borderRadius !== undefined ? `${style.borderRadius}px` : '0px',
-        boxSizing: 'border-box'
-      }"
-    />
-
-    <!-- 2. FAST PATH: Rounded Rectangle (Zero SVG Overhead, Pure Hardware-Accelerated CSS Box) -->
-    <div
-      v-else-if="type === 'draw-rounded-rect' && !style.gradient"
-      class="w-full h-full box-border"
-      :style="{
-        backgroundColor: effectiveBgColor,
-        borderStyle: strokeWidth > 0 && stroke && stroke !== 'transparent' ? (style.lineStyle || 'solid') : 'none',
-        borderColor: stroke || 'transparent',
-        borderWidth: `${strokeWidth}px`,
-        borderRadius: `${borderRadius || 8}px`,
-        boxSizing: 'border-box'
-      }"
-    />
-
-    <!-- 3. FAST PATH: Static Text (Zero SVG clipping, subpixel crisp typography, flex layout, background) -->
-    <div
-      v-else-if="isTextType"
+      v-if="isTextType"
       class="w-full h-full box-border flex select-none pointer-events-none"
       :style="{
         backgroundColor: effectiveTextBgColor,
@@ -325,10 +372,10 @@ const cylPaths = computed(() => {
         boxSizing: 'border-box',
         justifyContent: textJustifyContent,
         alignItems: textItemsAlign,
-        paddingLeft: '2px',
-        paddingRight: '2px',
-        paddingTop: '2px',
-        paddingBottom: '2px',
+        paddingLeft: `${textPadX}px`,
+        paddingRight: `${textPadX}px`,
+        paddingTop: `${textPadY}px`,
+        paddingBottom: `${textPadY}px`,
         color: textColor,
         fontSize: `${textFontSize}px`,
         fontWeight: textFontWeight,
@@ -354,19 +401,19 @@ const cylPaths = computed(() => {
       </span>
     </div>
 
-    <!-- 4. VECTOR PATHS (SVG On-Demand Rendering) -->
+    <!-- 2. VECTOR PATHS (SVG Unified Rendering: Rect/Square/RoundedRect 与直线共享同款物理像素对齐光栅管线，杜绝缩放边框发细差异) -->
     <svg 
       v-else
       class="w-full h-full overflow-visible"
       :viewBox="`0 0 ${width} ${height}`"
-      :preserveAspectRatio="type === 'draw-circle' ? 'xMidYMid meet' : 'none'"
+      preserveAspectRatio="none"
       shape-rendering="geometricPrecision"
       text-rendering="geometricPrecision"
     >
       <defs v-if="style.gradient">
         <!-- Linear gradient if enabled -->
         <linearGradient 
-          id="custom-gradient" 
+          :id="gradientId" 
           :x1="style.gradient.type === 'linear' ? '0%' : '50%'" 
           :y1="style.gradient.type === 'linear' ? '0%' : '50%'" 
           :x2="style.gradient.type === 'linear' ? '100%' : '100%'" 
@@ -381,44 +428,30 @@ const cylPaths = computed(() => {
         </linearGradient>
       </defs>
 
-      <!-- 1. Rectangle & Square (Fallback for gradient) -->
+      <!-- 1 & 2. Rectangle, Square & Rounded Rectangle (像素对齐 SVG 描边，与导线段完全一致) -->
       <rect
-        v-if="type === 'draw-rect' || type === 'draw-square'"
-        :x="pad"
-        :y="pad"
-        :width="innerW"
-        :height="innerH"
-        :rx="0"
-        :fill="style.gradient ? 'url(#custom-gradient)' : fill"
+        v-if="type === 'draw-rect' || type === 'draw-square' || type === 'draw-rounded-rect'"
+        :x="rectGeom.x"
+        :y="rectGeom.y"
+        :width="rectGeom.w"
+        :height="rectGeom.h"
+        :rx="rectGeom.rx"
+        :ry="rectGeom.rx"
+        :fill="style.gradient ? `url(#${gradientId})` : fill"
         :fill-opacity="fillOpacity"
-        :stroke="stroke"
-        :stroke-width="strokeWidth"
-        :stroke-dasharray="strokeDasharray"
+        :stroke="hasVisibleStroke ? stroke : 'none'"
+        :stroke-width="rectGeom.sw"
+        :stroke-dasharray="hasVisibleStroke ? strokeDasharray : undefined"
       />
 
-      <!-- 2. Rounded Rectangle (Fallback for streamer or gradient) -->
-      <rect
-        v-else-if="type === 'draw-rounded-rect'"
-        :x="pad"
-        :y="pad"
-        :width="innerW"
-        :height="innerH"
-        :rx="borderRadius || 10"
-        :ry="borderRadius || 10"
-        :fill="style.gradient ? 'url(#custom-gradient)' : fill"
-        :fill-opacity="fillOpacity"
-        :stroke="stroke"
-        :stroke-width="strokeWidth"
-        :stroke-dasharray="strokeDasharray"
-      />
-
-      <!-- 3. Circle (正圆: 严格使用 circle 闭合实体，绝对无缺口) -->
-      <circle
+      <!-- 3. Circle (支持1:1正圆与自由拉伸椭圆) -->
+      <ellipse
         v-else-if="type === 'draw-circle'"
         :cx="width / 2"
         :cy="height / 2"
-        :r="circleRadius"
-        :fill="style.gradient ? 'url(#custom-gradient)' : fill"
+        :rx="innerW / 2"
+        :ry="innerH / 2"
+        :fill="style.gradient ? `url(#${gradientId})` : fill"
         :fill-opacity="fillOpacity"
         :stroke="stroke"
         :stroke-width="strokeWidth"
@@ -432,7 +465,7 @@ const cylPaths = computed(() => {
         :cy="height / 2"
         :rx="innerW / 2"
         :ry="innerH / 2"
-        :fill="style.gradient ? 'url(#custom-gradient)' : fill"
+        :fill="style.gradient ? `url(#${gradientId})` : fill"
         :fill-opacity="fillOpacity"
         :stroke="stroke"
         :stroke-width="strokeWidth"

@@ -362,6 +362,29 @@ const sameBayVerificationCandidates = computed(() => {
     });
   });
 
+  // 若当前选中遥控/遥调点自带的返校校验点未在同间隔 POS_OPN 列表中（例如跨装置或别名不含 POS_OPN），补充加入候选确保不丢失
+  if ((isYk || isYt) && selectedPointId.value) {
+    const activePt = rawPointsList.value.find((p: any) => p.id === selectedPointId.value);
+    const activeVId = Number(
+      activePt?.targetVerificationPointId ||
+      (isYk ? activePt?.targetYxPointId : activePt?.targetYcPointId)
+    );
+    if (activeVId && !isNaN(activeVId) && !result.some(r => r.id === activeVId)) {
+      const vDef = findScadaPointDef(activeVId);
+      if (vDef.point && ((isYk && vDef.category === 'yx') || (isYt && vDef.category === 'yc'))) {
+        result.push({
+          index: idx++,
+          deviceId: vDef.device?.dev_id || vDef.device?.id || '',
+          deviceName: vDef.device?.dev_name || vDef.device?.name || '关联设备',
+          id: vDef.point.id,
+          name: vDef.point.name || String(vDef.point.id),
+          displayName: vDef.point.name || String(vDef.point.id),
+          alias: vDef.point.alias || vDef.point.type_name
+        });
+      }
+    }
+  }
+
   return result;
 });
 
@@ -394,10 +417,12 @@ const initializeCascadingSelection = () => {
     targetVPointId = action.targetVerificationPointId || action.targetPointId || targetVPointId;
   } else if (mapping.pointId) {
     targetPointId = Number(mapping.pointId);
-    if (mapping.pointCategory === 'teleSignal' || mapping.pointCategory === 'yx' || ['elec-breaker', 'elec-disconnector', 'elec-grounding', 'elec-handcart', 'ctrl-indicator'].includes(comp.type)) {
-      targetCategory = 'yx';
+    if (mapping.pointCategory === 'telemetry' || mapping.pointCategory === 'yc') {
+      targetCategory = 'yc';
     } else if (mapping.pointCategory === 'energy' || mapping.pointCategory === 'dd') {
       targetCategory = 'dd';
+    } else if (mapping.pointCategory === 'teleSignal' || mapping.pointCategory === 'yx' || ['elec-breaker', 'elec-disconnector', 'elec-grounding', 'elec-handcart', 'ctrl-indicator'].includes(comp.type)) {
+      targetCategory = 'yx';
     } else {
       targetCategory = 'yc';
     }
@@ -526,11 +551,12 @@ const handleSelectPointRow = (pt: any) => {
   };
   isUnboundPending.value = false;
 
-  // 默认尝试关联符合条件的返校点
-  if (!selectedVerificationPointId.value || !sameBayVerificationCandidates.value.some(c => c.id === selectedVerificationPointId.value)) {
-    if (pt.targetVerificationPointId && sameBayVerificationCandidates.value.some(c => c.id === pt.targetVerificationPointId)) {
-      selectedVerificationPointId.value = pt.targetVerificationPointId;
-    } else if (sameBayVerificationCandidates.value.length > 0) {
+  // 默认尝试关联当前选中测点自带的返校点，避免沿用同间隔下其它装置的旧返校点
+  const ptTargetVId = pt.targetVerificationPointId || (selectedCategory.value === 'yk' ? pt.targetYxPointId : pt.targetYcPointId);
+  if (ptTargetVId && (sameBayVerificationCandidates.value.some(c => c.id === ptTargetVId) || findScadaPointDef(Number(ptTargetVId)).point)) {
+    selectedVerificationPointId.value = ptTargetVId;
+  } else if (!selectedVerificationPointId.value || !sameBayVerificationCandidates.value.some(c => c.id === selectedVerificationPointId.value)) {
+    if (sameBayVerificationCandidates.value.length > 0) {
       selectedVerificationPointId.value = sameBayVerificationCandidates.value[0].id;
     } else {
       selectedVerificationPointId.value = null;
@@ -567,7 +593,7 @@ const handleSubmit = () => {
   emit('submit', {
     componentId: props.component.id,
     unbind: false,
-    deviceId: String(selectedDevId.value),
+    deviceId: String(currentDevice.value?.dev_id || currentDevice.value?.id || selectedDevId.value || ''),
     deviceName: currentDevice.value?.dev_name || currentDevice.value?.name,
     category: selectedCategory.value,
     point: selectedPoint.value,
@@ -669,7 +695,7 @@ const handleSubmit = () => {
                 :key="fac.fac_id || fac.id"
                 class="p-2.5 rounded border transition-colors text-left cursor-pointer"
                 :class="selectedFacId === (fac.fac_id || fac.id) ? 'bg-sky-700 text-white border-sky-900 font-bold shadow-xs' : 'bg-white border-[#cfc5b0] text-black hover:bg-[#fbf9f4]'"
-                @click="selectedFacId = (fac.fac_id || fac.id); selectedBayId = (fac.bays?.[0]?.bay_id || fac.bays?.[0]?.id || 0)"
+                @click="selectedFacId = (fac.fac_id || fac.id); selectedBayId = (fac.bays?.[0]?.bay_id || fac.bays?.[0]?.id || 0); selectedDevId = (fac.bays?.[0]?.devices?.[0]?.dev_id || fac.bays?.[0]?.devices?.[0]?.id || fac.bays?.[0]?.cb_devices?.[0]?.dev_id || fac.bays?.[0]?.cb_devices?.[0]?.id || 0)"
               >
                 <div class="truncate text-sm font-bold" :class="selectedFacId === (fac.fac_id || fac.id) ? 'text-white' : 'text-black'">{{ fac.fac_name || fac.name }}</div>
                 <div class="text-xs mt-1 truncate" :class="selectedFacId === (fac.fac_id || fac.id) ? 'text-sky-100 font-medium' : 'text-neutral-700 font-medium'">{{ fac.alias || '变电站' }}</div>
@@ -694,7 +720,7 @@ const handleSubmit = () => {
                 :key="bay.bay_id || bay.id"
                 class="p-2.5 rounded border transition-colors text-left cursor-pointer"
                 :class="selectedBayId === (bay.bay_id || bay.id) ? 'bg-sky-700 text-white border-sky-900 font-bold shadow-xs' : 'bg-white border-[#cfc5b0] text-black hover:bg-[#fbf9f4]'"
-                @click="selectedBayId = (bay.bay_id || bay.id); selectedDevId = (bay.devices?.[0]?.dev_id || bay.devices?.[0]?.id || 0)"
+                @click="selectedBayId = (bay.bay_id || bay.id); selectedDevId = (bay.devices?.[0]?.dev_id || bay.devices?.[0]?.id || bay.cb_devices?.[0]?.dev_id || bay.cb_devices?.[0]?.id || 0)"
               >
                 <div class="truncate text-sm font-bold" :class="selectedBayId === (bay.bay_id || bay.id) ? 'text-white' : 'text-black'">{{ bay.bay_name || bay.name }}</div>
                 <div class="text-xs mt-1 truncate" :class="selectedBayId === (bay.bay_id || bay.id) ? 'text-sky-100 font-medium' : 'text-neutral-700 font-medium'">{{ bay.alias || '配电间隔' }}</div>

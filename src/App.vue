@@ -42,10 +42,13 @@ import PrsBottomBar, { BottomWindowItem } from './components/PrsBottomBar.vue';
 import LoginModal from './components/LoginModal.vue';
 import DiskStorageModal from './components/DiskStorageModal.vue';
 import SystemHealthModal from './components/SystemHealthModal.vue';
+import PrinterSelectModal from './components/PrinterSelectModal.vue';
 import { windowClose, safeConfirm } from './utils/platform';
 import { 
   loadScreensFromDisk, 
   saveScreenToDisk, 
+  renameScreenOnDisk,
+  notifyScreensUpdatedOnDisk,
   deleteScreenFromDisk, 
   getDiskStorageConfig,
   getIndexScreen,
@@ -65,10 +68,11 @@ import {
   fetchScadaConfig,
   convertFacilitiesToDatasets,
   scadaFacilities,
-  rawYcValues
+  rawYcValues,
+  rawYxValues
 } from './utils/scadaClient';
-import { fetchBaseConfig, computeSafetyDays, scheduleMidnightTask, saveScreenOrder, applyScreenOrder } from './utils/cfgFileService';
-import { currentUser, canEditCanvas, isLoggedIn, logoutUser, canAccessModule, applyExternalUserSync } from './utils/auth';
+import { fetchBaseConfig, computeSafetyDays, scheduleMidnightTask, saveScreenOrder, applyScreenOrder, reconcileScreenOrder } from './utils/cfgFileService';
+import { currentUser, canEditCanvas, isLoggedIn, isAuthReady, ensureElectronAuthSynced, logoutUser, canAccessModule, applyExternalUserSync } from './utils/auth';
 import { 
   Sparkles, 
   Layers, 
@@ -90,8 +94,39 @@ import {
   Bell
 } from 'lucide-vue-next';
 
-// 1. Initial State: Load Multi-Screen Electrical Project (快速本地缓存引导与主索引初态加载，彻底消除一次系统图一闪而过)
+// ---------------- 深瑞 (Shenrui) SCADA 独立子模块窗口与总管底栏进程检测 ----------------
+// 在凝思系统 Electron 模式下，底栏是唯一常驻的总管进程；每个子模块拥有独立原生线程窗口
+const urlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+const standaloneModuleId = ref<string | null>(urlParams?.get('module') || null);
+const isDaemonBarOnly = computed(() => urlParams?.get('mode') === 'daemon-bar');
+const isStartMenuOnly = computed(() => urlParams?.get('mode') === 'start-menu');
+const isUserMenuOnly = computed(() => urlParams?.get('mode') === 'user-menu');
+
+const bootModeParam = urlParams?.get('mode') || '';
+const bootModuleParam = urlParams?.get('module') || '';
+const isMinimalBootProcess =
+  bootModeParam === 'daemon-bar' ||
+  bootModeParam === 'start-menu' ||
+  bootModeParam === 'user-menu' ||
+  bootModuleParam === 'alarm-window' ||
+  bootModuleParam === 'history-curve' ||
+  bootModuleParam === 'history-alarm' ||
+  bootModuleParam === 'report-window' ||
+  bootModuleParam === 'realtime-data' ||
+  bootModuleParam === 'health-monitor';
+
+// 1. Initial State: Load Multi-Screen Electrical Project (快速本地缓存引导与主索引初态加载，非画面进程跳过重型大屏序列化)
 function getInitialBootstrapData(): { screens: ScreenItem[]; initialScreen: ScreenItem; indexId: string; indexName: string } {
+  const isElectronEnv = typeof window !== 'undefined' && Boolean((window as any).electronAPI?.isElectron);
+  if (isMinimalBootProcess || isElectronEnv) {
+    const emptyScreen: ScreenItem = {
+      id: 'default-screen',
+      name: '监控运行',
+      screen: { id: 'default-screen', name: '监控运行', width: 1920, height: 1080, backgroundColor: '#080f1e' },
+      components: []
+    };
+    return { screens: [], initialScreen: emptyScreen, indexId: '', indexName: '' };
+  }
   try {
     const cached = localStorage.getItem('ge_scada_screens_cache_v3');
     const cachedIndexId = localStorage.getItem('scada_index_screen_id') || 'screen-transformer-detail';
@@ -131,7 +166,11 @@ const screen = ref<ScreenConfig>({
   updatedAt: new Date().toISOString()
 });
 
-const components = ref<ScreenComponent[]>(JSON.parse(JSON.stringify(bootstrapData.initialScreen.components)));
+const components = ref<ScreenComponent[]>(
+  isMinimalBootProcess || bootModuleParam === 'monitor-screen'
+    ? []
+    : JSON.parse(JSON.stringify(bootstrapData.initialScreen.components))
+);
 
 // 实时监控运行大屏独立状态（启动时严格同步主索引大屏，杜绝一次系统图闪烁）
 const monitorActiveScreenId = ref<string>(bootstrapData.initialScreen.id);
@@ -139,10 +178,14 @@ const monitorScreen = ref<ScreenConfig>({
   ...bootstrapData.initialScreen.screen,
   updatedAt: new Date().toISOString()
 });
-const monitorComponents = ref<ScreenComponent[]>(JSON.parse(JSON.stringify(bootstrapData.initialScreen.components)));
+const monitorComponents = ref<ScreenComponent[]>(
+  isMinimalBootProcess || bootModuleParam === 'graphic-editor'
+    ? []
+    : JSON.parse(JSON.stringify(bootstrapData.initialScreen.components))
+);
 const monitorReloadKey = ref<number>(0);
-const isBootLoading = ref<boolean>(true);
-const datasets = ref<DatasetItem[]>([...INITIAL_DATASETS]);
+const isBootLoading = ref<boolean>(!isMinimalBootProcess);
+const datasets = ref<DatasetItem[]>(isMinimalBootProcess ? [] : [...INITIAL_DATASETS]);
 const selectedIds = ref<string[]>([]);
 const zoom = ref<number>(0.62);
 const isStreaming = ref<boolean>(true);
@@ -177,14 +220,6 @@ const controlInitialDeviceId = ref<string | undefined>(undefined);
 const controlInitialPointId = ref<number | string | null>(null);
 const controlInitialTargetVerificationPointId = ref<number | string | null>(null);
 const showPreviewModal = ref(false); // Controlled via monitor-screen MdiWindow
-
-// ---------------- 深瑞 (Shenrui) SCADA 独立子模块窗口与总管底栏进程检测 ----------------
-// 在凝思系统 Electron 模式下，底栏是唯一常驻的总管进程；每个子模块拥有独立原生线程窗口
-const urlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-const standaloneModuleId = ref<string | null>(urlParams?.get('module') || null);
-const isDaemonBarOnly = computed(() => urlParams?.get('mode') === 'daemon-bar');
-const isStartMenuOnly = computed(() => urlParams?.get('mode') === 'start-menu');
-const isUserMenuOnly = computed(() => urlParams?.get('mode') === 'user-menu');
 
 const LOGIN_NOTICE_STORAGE_KEY = 'scada_pending_login_notice';
 const pendingModuleAfterLogin = ref<string | null>(null);
@@ -236,7 +271,8 @@ onMounted(() => {
     document.title = MODULE_TITLES[standaloneModuleId.value];
   }
 
-  // 跨窗口同步登录用户信息
+  // 跨窗口同步登录用户信息（仅同步当前运行期主进程内存态，重启后默认未登录）
+  void ensureElectronAuthSynced();
   if (typeof window !== 'undefined' && (window as any).electronAPI?.onUserUpdated) {
     (window as any).electronAPI.onUserUpdated((user: any) => {
       applyExternalUserSync(user);
@@ -264,7 +300,8 @@ onMounted(() => {
   }
 
   // 通知 Electron 窗口前端首帧已上屏渲染就绪，立即呼出消除白屏
-  nextTick(() => {
+  nextTick(async () => {
+    await ensureElectronAuthSynced();
     if (typeof window !== 'undefined' && (window as any).electronAPI?.notifyAppReady) {
       try {
         (window as any).electronAPI.notifyAppReady();
@@ -407,12 +444,47 @@ const getWindow = (id: string): MdiWindowItem => {
   return mdiWindows.value.find(w => w.id === id) || mdiWindows.value[0];
 };
 
+// 以 graph/ 真实文件为准，结合 cfg/base.json 中的 SCREEN_ORDER 进行排序和自动纠偏
+const applyReconciledGraphScreens = async (
+  rawScreens: ScreenItem[],
+  idxCfg?: { indexScreenName?: string; indexScreenId?: string },
+  renamedHints?: Record<string, string>
+): Promise<ScreenItem[]> => {
+  let nextScreens: ScreenItem[] = [...(rawScreens || [])];
+  try {
+    const cfg = await fetchBaseConfig().catch(() => null);
+    const reconciled = reconcileScreenOrder(nextScreens, cfg?.SCREEN_ORDER, renamedHints);
+    nextScreens = reconciled.screens;
+    if (reconciled.orderChanged) {
+      await saveScreenOrder(reconciled.screenOrder);
+    }
+  } catch (err) {
+    console.warn('[SCADA] 同步 cfg/base.json 画面顺序失败:', err);
+  }
+  screens.value = nextScreens;
+  diskFileCount.value = nextScreens.length;
+  saveScreensToLocalCache(nextScreens);
+  if (idxCfg?.indexScreenId || idxCfg?.indexScreenName) {
+    indexScreenId.value = idxCfg.indexScreenId || '';
+    indexScreenName.value = idxCfg.indexScreenName || '';
+    try {
+      localStorage.setItem('scada_index_screen_id', indexScreenId.value);
+      localStorage.setItem('scada_index_screen_name', indexScreenName.value);
+    } catch {}
+  }
+  return nextScreens;
+};
+
 // 从 cfg/base.json 检索并重排画面顺序 (支持热更新与冷启动检索)
 const reloadAndApplyScreenOrder = async () => {
   try {
     const cfg = await fetchBaseConfig();
-    if (cfg && Array.isArray(cfg.SCREEN_ORDER) && cfg.SCREEN_ORDER.length > 0) {
-      screens.value = applyScreenOrder(screens.value, cfg.SCREEN_ORDER);
+    if (cfg && Array.isArray(cfg.SCREEN_ORDER)) {
+      const reconciled = reconcileScreenOrder(screens.value, cfg.SCREEN_ORDER);
+      screens.value = reconciled.screens;
+      if (reconciled.orderChanged) {
+        await saveScreenOrder(reconciled.screenOrder);
+      }
     }
   } catch (err) {
     console.warn('[SCADA] 检索 cfg/base.json 画面顺序失败:', err);
@@ -453,8 +525,10 @@ const openWindow = async (id: string) => {
     focusWindow(id);
 
     // 每次打开 图形编辑界面(graphic-editor) / 实时监控界面(monitor-screen) 就在此检索画面顺序并应用
-    if (id === 'graphic-editor' || id === 'monitor-screen') {
+    if (id === 'graphic-editor') {
       await reloadAndApplyScreenOrder();
+    } else if (id === 'monitor-screen') {
+      await reloadMonitorFromDiskInternal(undefined, false);
     }
   }
 };
@@ -490,11 +564,17 @@ const handleStartMenuItemClick = async (id: string) => {
 };
 
 // 专用用户菜单项点击调度 (Electron 环境下广播用户操作并自动收起菜单，Web 模式直接执行)
+let lastUserMenuTriggerTime = 0;
 const handleUserActionFromMenu = async (action: string) => {
+  const now = Date.now();
+  if (now - lastUserMenuTriggerTime < 250) return;
+  lastUserMenuTriggerTime = now;
+
   if (typeof window !== 'undefined' && (window as any).electronAPI?.sendUserAction) {
     try {
       await (window as any).electronAPI.sendUserAction(action);
       await (window as any).electronAPI.closeUserMenu?.();
+      await (window as any).electronAPI.closeStartMenu?.();
       return;
     } catch (e) {
       console.warn('发送用户操作失败:', e);
@@ -700,7 +780,7 @@ let cleanupScreensUpdated: (() => void) | null = null;
 let screensBroadcastChannel: BroadcastChannel | null = null;
 
 const showDiskNotification = (msg: string) => {
-  diskNotification.value = msg;
+  diskNotification.value = String(msg || '').replace(/大屏/g, '画面');
   if (diskNotificationTimer) clearTimeout(diskNotificationTimer);
   diskNotificationTimer = setTimeout(() => {
     diskNotification.value = '';
@@ -717,14 +797,17 @@ const syncActiveScreenToProject = () => {
 };
 
 // Switch active screen (in-memory only; no automatic disk saving)
-const handleSwitchScreen = async (screenId: string) => {
-  if (screenId === activeScreenId.value) return;
+const handleSwitchScreen = async (screenRef: string) => {
+  const key = String(screenRef || '').trim();
+  if (!key) return;
+  const target =
+    screens.value.find(s => s.id === key) ||
+    screens.value.find(s => s.name.trim() === key) ||
+    screens.value.find(s => s.name.trim().toLowerCase() === key.toLowerCase());
+  if (!target || target.id === activeScreenId.value) return;
   syncActiveScreenToProject();
 
-  const target = screens.value.find(s => s.id === screenId);
-  if (!target) return;
-
-  activeScreenId.value = screenId;
+  activeScreenId.value = target.id;
   screen.value = { ...target.screen };
   components.value = target.components || [];
   selectedIds.value = [];
@@ -863,7 +946,7 @@ const handleAddScreen = async (payload: {
 
   screens.value.push(newScreenItem);
   await handleSwitchScreen(newId);
-  showDiskNotification(`已新建大屏「${uniqueName}」，点击保存按钮可同步至 graph/ 目录`);
+  showDiskNotification(`已新建画面「${uniqueName}」，点击保存按钮可同步至 graph/ 目录`);
 };
 
 // Duplicate screen (names must be unique)
@@ -889,31 +972,98 @@ const handleDuplicateScreen = async (screenId: string) => {
 
   screens.value.push(cloned);
   await handleSwitchScreen(newId);
-  showDiskNotification(`已克隆大屏「${uniqueName}」，点击保存按钮可同步至 graph/ 目录`);
+  showDiskNotification(`已克隆画面「${uniqueName}」，点击保存按钮可同步至 graph/ 目录`);
 };
 
-// Rename screen (names must be unique)
+// 记录尚未同步到磁盘的画面原始文件名（防止重命名后保存残留旧 JSON 文件）
+const pendingRenameOldNames = new Map<string, string>();
+
+// Rename screen (names must be unique; immediately syncs graph/ file & cfg/base.json SCREEN_ORDER)
 const handleRenameScreen = async (payload: { screenId: string; newName: string }) => {
   const target = screens.value.find(s => s.id === payload.screenId);
-  if (target) {
-    const oldName = target.name;
-    const trimmed = payload.newName.trim();
-    if (!trimmed) return;
-    const isTaken = screens.value.some(s => s.id !== payload.screenId && s.name.trim().toLowerCase() === trimmed.toLowerCase());
-    if (isTaken) {
-      showDiskNotification(`画面「${trimmed}」已存在，画面名称为唯一识别标识，不可重复！`);
-      return;
+  if (!target) return;
+
+  const oldName = target.name;
+  const trimmed = payload.newName.trim();
+  if (!trimmed || trimmed === oldName) return;
+  if (/[\\/:*?"<>|]/.test(trimmed)) {
+    showDiskNotification('画面名称不能包含 \\ / : * ? " < > | 等非法文件名字符');
+    return;
+  }
+
+  const isTaken = screens.value.some(
+    s => s.id !== payload.screenId && s.name.trim().toLowerCase() === trimmed.toLowerCase()
+  );
+  if (isTaken) {
+    showDiskNotification(`画面「${trimmed}」已存在，画面名称为唯一识别标识，不可重复！`);
+    return;
+  }
+
+  if (!pendingRenameOldNames.has(target.id)) {
+    pendingRenameOldNames.set(target.id, oldName);
+  }
+
+  target.name = trimmed;
+  target.screen.name = trimmed;
+  if (target.id === activeScreenId.value) {
+    screen.value.name = trimmed;
+  }
+  if (monitorActiveScreenId.value === target.id) {
+    monitorScreen.value.name = trimmed;
+  }
+
+  if (
+    target.id === indexScreenId.value ||
+    oldName.trim().toLowerCase() === indexScreenName.value.trim().toLowerCase()
+  ) {
+    indexScreenName.value = trimmed;
+    try {
+      localStorage.setItem('scada_index_screen_name', trimmed);
+      localStorage.setItem('scada_index_screen_id', target.id);
+    } catch {}
+    await setIndexScreen(trimmed, target.id);
+  }
+
+  // 原地替换 cfg/base.json 的 SCREEN_ORDER，确保与 graph/ 真实文件名一致
+  try {
+    const baseCfg = await fetchBaseConfig().catch(() => null);
+    if (baseCfg && Array.isArray(baseCfg.SCREEN_ORDER) && baseCfg.SCREEN_ORDER.length > 0) {
+      const oldLow = oldName.trim().toLowerCase();
+      let replaced = false;
+      const nextOrder = baseCfg.SCREEN_ORDER.map((entry: string) => {
+        if (String(entry || '').trim().toLowerCase() === oldLow) {
+          replaced = true;
+          return trimmed;
+        }
+        return entry;
+      });
+      if (!replaced) nextOrder.push(trimmed);
+      await saveScreenOrder(nextOrder);
+    } else {
+      await saveScreenOrder(screens.value.map(s => s.name));
     }
-    target.name = trimmed;
-    target.screen.name = trimmed;
-    if (target.id === activeScreenId.value) {
-      screen.value.name = trimmed;
-    }
-    if (target.id === indexScreenId.value || oldName === indexScreenName.value) {
-      indexScreenName.value = trimmed;
-      await setIndexScreen(trimmed, target.id);
-    }
-    showDiskNotification(`已重命名画面: ${oldName} -> ${trimmed} (保存生效)`);
+  } catch {}
+
+  const diskOldName = pendingRenameOldNames.get(target.id) || oldName;
+  const renameRes = await renameScreenOnDisk(diskOldName, trimmed, target.id);
+  saveScreensToLocalCache(screens.value);
+
+  if (renameRes.success) {
+    pendingRenameOldNames.delete(target.id);
+    try {
+      screensBroadcastChannel?.postMessage({
+        type: 'screen-saved',
+        screenId: target.id,
+        screenName: trimmed
+      });
+    } catch {}
+    showDiskNotification(
+      renameRes.skipped
+        ? `已重命名画面: ${oldName} -> ${trimmed} (保存时将写入新文件)`
+        : `已重命名画面及文件: ${oldName} -> ${trimmed}`
+    );
+  } else {
+    showDiskNotification(`重命名文件失败: ${renameRes.error || '将在保存时同步'}`);
   }
 };
 
@@ -926,13 +1076,48 @@ const handleDeleteScreen = async (screenId: string) => {
   const toDelete = screens.value.find(s => s.id === screenId);
   if (!safeConfirm(`确定要删除画面「${toDelete?.name || ''}」及其磁盘 JSON 文件吗？`)) return;
 
+  pendingRenameOldNames.delete(screenId);
   if (toDelete) {
     await deleteScreenFromDisk(toDelete.name);
-    showDiskNotification(`已删除磁盘大屏文件: ${toDelete.name}.json`);
+    showDiskNotification(`已删除磁盘画面文件: ${toDelete.name}.json`);
   }
 
   screens.value = screens.value.filter(s => s.id !== screenId);
+  try {
+    const baseCfg = await fetchBaseConfig().catch(() => null);
+    const reconciled = reconcileScreenOrder(screens.value, baseCfg?.SCREEN_ORDER);
+    screens.value = reconciled.screens;
+    if (reconciled.orderChanged) {
+      await saveScreenOrder(reconciled.screenOrder);
+    }
+  } catch {}
+
+  if (
+    toDelete &&
+    (toDelete.id === indexScreenId.value ||
+      toDelete.name.trim().toLowerCase() === indexScreenName.value.trim().toLowerCase())
+  ) {
+    const fallbackIdx = screens.value[0];
+    if (fallbackIdx) {
+      indexScreenId.value = fallbackIdx.id;
+      indexScreenName.value = fallbackIdx.name;
+      try {
+        localStorage.setItem('scada_index_screen_id', fallbackIdx.id);
+        localStorage.setItem('scada_index_screen_name', fallbackIdx.name);
+      } catch {}
+      await setIndexScreen(fallbackIdx.name, fallbackIdx.id);
+    }
+  }
+
+  saveScreensToLocalCache(screens.value);
   diskFileCount.value = screens.value.length;
+  try {
+    screensBroadcastChannel?.postMessage({
+      type: 'screen-saved',
+      screenId,
+      screenName: toDelete?.name
+    });
+  } catch {}
   if (activeScreenId.value === screenId) {
     const nextScreen = screens.value[0];
     activeScreenId.value = nextScreen.id;
@@ -956,12 +1141,28 @@ const handleSaveCurrentScreenToDisk = async () => {
   cur.components = JSON.parse(JSON.stringify(components.value));
   saveScreensToLocalCache(screens.value);
 
+  const pendingOldName = pendingRenameOldNames.get(cur.id);
   isSavingDisk.value = true;
   try {
-    const res = await saveScreenToDisk(cur);
+    const res = await saveScreenToDisk(cur, pendingOldName);
     if (res.success) {
+      pendingRenameOldNames.delete(cur.id);
+      try {
+        const baseCfg = await fetchBaseConfig().catch(() => null);
+        if (baseCfg) {
+          const reconciled = reconcileScreenOrder(
+            screens.value,
+            baseCfg.SCREEN_ORDER,
+            pendingOldName ? { [cur.name]: pendingOldName } : undefined
+          );
+          if (reconciled.orderChanged) {
+            await saveScreenOrder(reconciled.screenOrder);
+          }
+        }
+      } catch {}
+
       diskFileCount.value = screens.value.length;
-      showDiskNotification(`已保存当前大屏「${cur.name}」到 graph/${res.filename || cur.name + '.json'}`);
+      showDiskNotification(`已保存当前画面「${cur.name}」到 graph/${res.filename || cur.name + '.json'}`);
 
       // 关键 SCADA 规则：保存后，修改在实时监控中同步体现并广播至所有窗口
       if (monitorActiveScreenId.value === cur.id) {
@@ -986,62 +1187,164 @@ const handleSaveCurrentScreenToDisk = async () => {
   }
 };
 
-// 监控大屏独立切换与重载控制 (与图形编辑界面的未保存草稿彻底解耦)
-const handleMonitorSwitchScreen = (screenId: string) => {
-  const target = screens.value.find(s => s.id === screenId);
+// 监控大屏独立切换与重载控制：每次按画面名称跳转时强制从磁盘重新加载最新工程，并从 0 完整卸载重建渲染
+let monitorSwitchSeq = 0;
+
+const resolveScreenByNameOrId = (list: ScreenItem[], targetKey: string, fallbackName = ''): ScreenItem | undefined => {
+  const k = String(targetKey || '').trim();
+  if (!k && !fallbackName) return undefined;
+  const kLower = k.toLowerCase();
+
+  // 1. 优先按界面名称精确匹配（忽略首尾空格）
+  if (k) {
+    const exactByName = list.find(s => s.name.trim() === k);
+    if (exactByName) return exactByName;
+    const ciByName = list.find(s => s.name.trim().toLowerCase() === kLower);
+    if (ciByName) return ciByName;
+  }
+
+  // 2. 若旧按钮仅保存了历史 screenId，且原界面已被同名新界面 A 替换，使用旧 ID 反查到的名称匹配最新 A
+  if (fallbackName) {
+    const leg = fallbackName.trim();
+    const legLower = leg.toLowerCase();
+    const byLegName = list.find(s => s.name.trim() === leg) || list.find(s => s.name.trim().toLowerCase() === legLower);
+    if (byLegName) return byLegName;
+  }
+
+  // 3. 兼容兜底：按 screenId 匹配
+  if (k) {
+    return list.find(s => s.id === k);
+  }
+  return undefined;
+};
+
+const handleMonitorSwitchScreen = async (targetKey: string) => {
+  const trimmedKey = String(targetKey || '').trim();
+  if (!trimmedKey) return;
+
+  const seq = ++monitorSwitchSeq;
+  const previousMatchedById = screens.value.find(s => s.id === trimmedKey);
+  const fallbackLegacyName = previousMatchedById?.name?.trim() || '';
+  let renamedHints: Record<string, string> | undefined;
+
+  try {
+    const [res] = await Promise.all([
+      loadScreensFromDisk(),
+      standaloneModuleId.value === 'monitor-screen'
+        ? Promise.resolve(null)
+        : refreshCustomSymbolsFromDisk().catch(() => null)
+    ]);
+    if (seq !== monitorSwitchSeq) return;
+
+    if (res.success && res.screens && res.screens.length > 0 && res.source !== 'local_fallback') {
+      renamedHints = res.renamedHints;
+      await applyReconciledGraphScreens(res.screens, res.indexScreen, res.renamedHints);
+    }
+  } catch (err) {
+    console.warn('[SCADA] 跳转画面时从磁盘重载失败，将使用当前工程列表:', err);
+  }
+
+  if (seq !== monitorSwitchSeq) return;
+  let renamedTargetName = '';
+  if (renamedHints) {
+    const keyLow = trimmedKey.toLowerCase();
+    const legLow = fallbackLegacyName.toLowerCase();
+    for (const [newN, oldN] of Object.entries(renamedHints)) {
+      const oldLow = String(oldN || '').trim().toLowerCase();
+      if (oldLow === keyLow || (legLow && oldLow === legLow)) {
+        renamedTargetName = newN;
+        break;
+      }
+    }
+  }
+  const target = resolveScreenByNameOrId(
+    screens.value,
+    trimmedKey,
+    renamedTargetName || fallbackLegacyName
+  );
   if (!target) return;
-  monitorActiveScreenId.value = screenId;
-  monitorScreen.value = JSON.parse(JSON.stringify(target.screen));
-  monitorComponents.value = JSON.parse(JSON.stringify(target.components));
+
+  invalidateAssociatedPointsCache();
+  monitorActiveScreenId.value = target.id;
+  if (standaloneModuleId.value === 'monitor-screen') {
+    monitorScreen.value = target.screen;
+    monitorComponents.value = target.components;
+  } else {
+    monitorScreen.value = JSON.parse(JSON.stringify(target.screen));
+    monitorComponents.value = JSON.parse(JSON.stringify(target.components));
+  }
   monitorReloadKey.value++;
 };
 
-const reloadMonitorFromDiskInternal = async (explicitScreenId?: string, notify = false) => {
-  invalidateAssociatedPointsCache();
-  try {
-    await Promise.all([
-      refreshCustomSymbolsFromDisk().catch(() => {}),
-      fetchAllDatasetsFromDisk()
-        .then((loadedDatasets) => {
-          if (loadedDatasets && loadedDatasets.length > 0) {
-            datasets.value = loadedDatasets;
-            syncDatasetFastIndex(loadedDatasets);
-          }
-        })
-        .catch(() => {})
-    ]);
+let monitorReloadInFlight: Promise<void> | null = null;
 
-    const res = await loadScreensFromDisk();
-    if (res.success && res.screens && res.screens.length > 0) {
-      let nextScreens: ScreenItem[] = JSON.parse(JSON.stringify(res.screens));
-      try {
-        const cfg = await fetchBaseConfig();
-        if (cfg && Array.isArray(cfg.SCREEN_ORDER) && cfg.SCREEN_ORDER.length > 0) {
-          nextScreens = applyScreenOrder(nextScreens, cfg.SCREEN_ORDER);
+const reloadMonitorFromDiskInternal = async (explicitScreenId?: string, notify = false) => {
+  if (monitorReloadInFlight) {
+    await monitorReloadInFlight;
+    return;
+  }
+
+  const run = async () => {
+    const prevMonitorName = monitorScreen.value?.name?.trim() || '';
+    let renamedPrevTargetName = '';
+    invalidateAssociatedPointsCache();
+    try {
+      await Promise.all([
+        standaloneModuleId.value === 'monitor-screen'
+          ? Promise.resolve()
+          : refreshCustomSymbolsFromDisk().catch(() => {}),
+        fetchAllDatasetsFromDisk()
+          .then((loadedDatasets) => {
+            if (loadedDatasets && loadedDatasets.length > 0) {
+              datasets.value = loadedDatasets;
+              syncDatasetFastIndex(loadedDatasets);
+            }
+          })
+          .catch(() => {})
+      ]);
+
+      const res = await loadScreensFromDisk();
+      if (res.success && res.screens && res.screens.length > 0) {
+        if (prevMonitorName && res.renamedHints) {
+          const prevLow = prevMonitorName.toLowerCase();
+          for (const [newN, oldN] of Object.entries(res.renamedHints)) {
+            if (String(oldN || '').trim().toLowerCase() === prevLow) {
+              renamedPrevTargetName = newN;
+              break;
+            }
+          }
         }
-      } catch {}
-      screens.value = nextScreens;
-      saveScreensToLocalCache(nextScreens);
-      diskFileCount.value = nextScreens.length;
-      if (res.indexScreen?.indexScreenId || res.indexScreen?.indexScreenName) {
-        indexScreenId.value = res.indexScreen.indexScreenId || indexScreenId.value;
-        indexScreenName.value = res.indexScreen.indexScreenName || indexScreenName.value;
+        await applyReconciledGraphScreens(res.screens, res.indexScreen, res.renamedHints);
+      }
+    } catch (err) {
+      console.warn('[SCADA] 重新加载画面失败:', err);
+    }
+    const curId = explicitScreenId || monitorActiveScreenId.value || activeScreenId.value;
+    const target =
+      screens.value.find(s => s.id === curId) ||
+      (prevMonitorName ? screens.value.find(s => s.name.trim().toLowerCase() === prevMonitorName.toLowerCase()) : undefined) ||
+      (renamedPrevTargetName ? screens.value.find(s => s.name.trim().toLowerCase() === renamedPrevTargetName.toLowerCase()) : undefined) ||
+      screens.value[0];
+    if (target) {
+      monitorActiveScreenId.value = target.id;
+      if (standaloneModuleId.value === 'monitor-screen') {
+        monitorScreen.value = target.screen;
+        monitorComponents.value = target.components;
+      } else {
+        monitorScreen.value = JSON.parse(JSON.stringify(target.screen));
+        monitorComponents.value = JSON.parse(JSON.stringify(target.components));
+      }
+      monitorReloadKey.value++;
+      if (notify) {
+        showDiskNotification(`已完全重新加载画面「${target.name}」`);
       }
     }
-  } catch (err) {
-    console.warn('[SCADA] 重新加载画面失败:', err);
-  }
-  const curId = explicitScreenId || monitorActiveScreenId.value || activeScreenId.value;
-  const target = screens.value.find(s => s.id === curId) || screens.value[0];
-  if (target) {
-    monitorActiveScreenId.value = target.id;
-    monitorScreen.value = JSON.parse(JSON.stringify(target.screen));
-    monitorComponents.value = JSON.parse(JSON.stringify(target.components));
-    monitorReloadKey.value++;
-    if (notify) {
-      showDiskNotification(`已完全重新加载大屏「${target.name}」`);
-    }
-  }
+  };
+
+  monitorReloadInFlight = run().finally(() => {
+    monitorReloadInFlight = null;
+  });
+  await monitorReloadInFlight;
 };
 
 const handleReloadCurrentMonitorScreen = async () => {
@@ -1057,7 +1360,7 @@ const handleSetIndexScreen = async (screenId: string) => {
     if (res.success) {
       indexScreenId.value = target.id;
       indexScreenName.value = target.name;
-      showDiskNotification(`已配置「${target.name}」为用户登录成功后显示的主索引大屏`);
+      showDiskNotification(`已配置「${target.name}」为用户登录成功后显示的主索引画面`);
     } else {
       showDiskNotification(`配置主索引失败: ${res.error || ''}`);
     }
@@ -1067,15 +1370,33 @@ const handleSetIndexScreen = async (screenId: string) => {
 };
 
 // Reload screens from disk files
-const handleReloadScreensFromDisk = (newScreens: ScreenItem[], idxCfg?: { indexScreenName?: string; indexScreenId?: string }) => {
+const handleReloadScreensFromDisk = async (
+  newScreens: ScreenItem[],
+  idxCfg?: { indexScreenName?: string; indexScreenId?: string },
+  renamedHints?: Record<string, string>
+) => {
   if (!newScreens || newScreens.length === 0) return;
-  screens.value = newScreens;
-  diskFileCount.value = newScreens.length;
-  if (idxCfg?.indexScreenId || idxCfg?.indexScreenName) {
-    indexScreenId.value = idxCfg.indexScreenId || '';
-    indexScreenName.value = idxCfg.indexScreenName || '';
+  const prevActiveName = screen.value?.name?.trim() || '';
+  const prevMonitorName = monitorScreen.value?.name?.trim() || '';
+  pendingRenameOldNames.clear();
+
+  const reconciledScreens = await applyReconciledGraphScreens(newScreens, idxCfg, renamedHints);
+
+  let renamedActiveTarget = '';
+  let renamedMonitorTarget = '';
+  if (renamedHints) {
+    for (const [newN, oldN] of Object.entries(renamedHints)) {
+      const oldLow = String(oldN || '').trim().toLowerCase();
+      if (prevActiveName && oldLow === prevActiveName.toLowerCase()) renamedActiveTarget = newN;
+      if (prevMonitorName && oldLow === prevMonitorName.toLowerCase()) renamedMonitorTarget = newN;
+    }
   }
-  const found = newScreens.find(s => s.id === activeScreenId.value) || newScreens[0];
+
+  const found =
+    reconciledScreens.find(s => s.id === activeScreenId.value) ||
+    (prevActiveName ? reconciledScreens.find(s => s.name.trim().toLowerCase() === prevActiveName.toLowerCase()) : undefined) ||
+    (renamedActiveTarget ? reconciledScreens.find(s => s.name.trim().toLowerCase() === renamedActiveTarget.toLowerCase()) : undefined) ||
+    reconciledScreens[0];
   activeScreenId.value = found.id;
   screen.value = JSON.parse(JSON.stringify(found.screen));
   components.value = JSON.parse(JSON.stringify(found.components));
@@ -1084,12 +1405,26 @@ const handleReloadScreensFromDisk = (newScreens: ScreenItem[], idxCfg?: { indexS
   recordHistory();
 
   // 同时也刷新监控运行画面独立状态
-  const monitorFound = newScreens.find(s => s.id === monitorActiveScreenId.value) || found;
+  const monitorFound =
+    reconciledScreens.find(s => s.id === monitorActiveScreenId.value) ||
+    (prevMonitorName ? reconciledScreens.find(s => s.name.trim().toLowerCase() === prevMonitorName.toLowerCase()) : undefined) ||
+    (renamedMonitorTarget ? reconciledScreens.find(s => s.name.trim().toLowerCase() === renamedMonitorTarget.toLowerCase()) : undefined) ||
+    found;
   monitorActiveScreenId.value = monitorFound.id;
   monitorScreen.value = JSON.parse(JSON.stringify(monitorFound.screen));
   monitorComponents.value = JSON.parse(JSON.stringify(monitorFound.components));
+  monitorReloadKey.value++;
 
-  showDiskNotification(`已从 graph/ 目录重新加载 ${newScreens.length} 个大屏文件`);
+  await notifyScreensUpdatedOnDisk({ screenId: found.id, screenName: found.name });
+  try {
+    screensBroadcastChannel?.postMessage({
+      type: 'screen-saved',
+      screenId: found.id,
+      screenName: found.name
+    });
+  } catch {}
+
+  showDiskNotification(`已从 graph/ 目录重新加载 ${reconciledScreens.length} 个画面文件`);
 };
 
 // 2. Undo / Redo History System
@@ -1351,6 +1686,7 @@ const handleUpdateDrawingStyle = (payload: { key: string; value: any }) => {
   if (selectedIds.value.length > 0) {
     const updatedList = selectedComponents.value.map(comp => {
       const st = { ...(comp.style || {}) };
+      const isButtonComp = comp.type === 'ctrl-button' || comp.category === 'buttons';
       const isTextOrTelemetry = comp.type === 'draw-text' || 
         comp.type === 'metric-header' || 
         comp.type === 'metric-float' || 
@@ -1360,11 +1696,16 @@ const handleUpdateDrawingStyle = (payload: { key: string; value: any }) => {
         comp.type.includes('sign') || 
         comp.type.includes('metric');
       if (key === 'stroke') {
-        st.stroke = value;
-        st.borderColor = value;
-        if (isTextOrTelemetry) {
+        if (isButtonComp) {
           st.textColor = value;
           st.color = value;
+        } else {
+          st.stroke = value;
+          st.borderColor = value;
+          if (isTextOrTelemetry) {
+            st.textColor = value;
+            st.color = value;
+          }
         }
       } else if (key === 'fill') {
         const prevFill = st.fill ?? st.bgColor;
@@ -1458,13 +1799,8 @@ const handlePaste = (pos?: { x: number; y: number }) => {
 
   const existingNames = components.value.map(c => c.name);
   const pasted: ScreenComponent[] = clipboard.value.map((comp, idx) => {
-    let targetX = comp.x + shiftX;
-    let targetY = comp.y + shiftY;
-
-    if (isSnap) {
-      targetX = Math.round(targetX / gs) * gs;
-      targetY = Math.round(targetY / gs) * gs;
-    }
+    const targetX = Math.round(comp.x + shiftX);
+    const targetY = Math.round(comp.y + shiftY);
 
     const uniqueName = generateUniqueDuplicateName(comp.name, existingNames, '组件');
     existingNames.push(uniqueName);
@@ -1501,12 +1837,8 @@ const handleDuplicate = (target: ScreenComponent | ScreenComponent[]) => {
   const shiftY = targetAnchorY - anchor.y;
 
   const duplicates: ScreenComponent[] = items.map((comp, idx) => {
-    let targetX = comp.x + shiftX;
-    let targetY = comp.y + shiftY;
-    if (isSnap) {
-      targetX = Math.round(targetX / gs) * gs;
-      targetY = Math.round(targetY / gs) * gs;
-    }
+    const targetX = Math.round(comp.x + shiftX);
+    const targetY = Math.round(comp.y + shiftY);
 
     const uniqueName = generateUniqueDuplicateName(comp.name, existingNames, '组件');
     existingNames.push(uniqueName);
@@ -1737,14 +2069,14 @@ const handleGroup = (targets?: ScreenComponent[]) => {
   const minY = Math.min(...compsToGroup.map(c => c.y));
   const maxX = Math.max(...compsToGroup.map(c => c.x + c.width));
   const maxY = Math.max(...compsToGroup.map(c => c.y + c.height));
-  const groupW = Math.max(10, maxX - minX);
-  const groupH = Math.max(10, maxY - minY);
+  const groupW = Math.max(1, Math.round(maxX - minX));
+  const groupH = Math.max(1, Math.round(maxY - minY));
   const maxZ = Math.max(...compsToGroup.map(c => c.zIndex || 1));
 
   const relativeChildren: ScreenComponent[] = compsToGroup.map(c => ({
     ...JSON.parse(JSON.stringify(c)),
-    x: c.x - minX,
-    y: c.y - minY
+    x: Math.round(c.x - minX),
+    y: Math.round(c.y - minY)
   }));
 
   const groupComp: ScreenComponent = {
@@ -1786,16 +2118,26 @@ const handleUngroup = (groupTarget?: ScreenComponent) => {
 
   const scaleX = target.width / baseW;
   const scaleY = target.height / baseH;
+  const uniformScale = Math.min(scaleX, scaleY);
 
-  const unpackedChildren: ScreenComponent[] = target.children.map((c, idx) => ({
-    ...JSON.parse(JSON.stringify(c)),
-    id: `comp-ungrouped-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 4)}`,
-    x: Math.round(target.x + c.x * scaleX),
-    y: Math.round(target.y + c.y * scaleY),
-    width: Math.max(10, Math.round(c.width * scaleX)),
-    height: Math.max(6, Math.round(c.height * scaleY)),
-    zIndex: (target.zIndex || 1) + idx
-  }));
+  const unpackedChildren: ScreenComponent[] = target.children.map((c, idx) => {
+    const cloned: ScreenComponent = JSON.parse(JSON.stringify(c));
+    if (cloned.type === 'draw-text' || cloned.type === 'metric-header' || cloned.type === 'metric-float' || cloned.type === 'metric-counter' || cloned.type === 'metric-digital' || cloned.type === 'ctrl-button') {
+      const baseFs = cloned.style?.fontSize ?? (cloned.type === 'draw-text' || cloned.type === 'metric-header' ? 14 : cloned.type === 'metric-float' ? 25 : 0);
+      if (baseFs > 0) {
+        cloned.style = { ...(cloned.style || {}), fontSize: Math.max(4, Math.round(Number(baseFs) * uniformScale * 100) / 100) };
+      }
+    }
+    return {
+      ...cloned,
+      id: `comp-ungrouped-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 4)}`,
+      x: Math.round(target.x + (c.x - baseMinX) * scaleX),
+      y: Math.round(target.y + (c.y - baseMinY) * scaleY),
+      width: Math.max(1, Math.round(c.width * scaleX)),
+      height: Math.max(1, Math.round(c.height * scaleY)),
+      zIndex: (target.zIndex || 1) + idx
+    };
+  });
 
   const remaining = components.value.filter(c => c.id !== target.id);
   components.value = [...remaining, ...unpackedChildren];
@@ -1842,6 +2184,7 @@ const handleBatchBindPoints = (bindings: Array<{ compId: string; point: any; cat
     if (comp) {
       const pointKey = `${b.deviceId}_${b.category.toUpperCase()}_${b.point.pointId}`;
       if (!comp.data) comp.data = { mapping: {} };
+      comp.data.useStatic = false;
       comp.data.datasetId = b.datasetId || 'ds-substation-scada';
       comp.data.mapping = {
         ...comp.data.mapping,
@@ -1852,6 +2195,13 @@ const handleBatchBindPoints = (bindings: Array<{ compId: string; point: any; cat
         stateKey: pointKey,
         statusKey: pointKey
       };
+      if (comp.customProps) {
+        delete comp.customProps.pointId;
+        delete comp.customProps.pointKey;
+        delete comp.customProps.yx_id;
+        delete comp.customProps.yxId;
+        delete comp.customProps.deviceId;
+      }
     }
   });
   recordHistory();
@@ -1882,6 +2232,7 @@ const handleDataAssociationSubmit = (payload: {
   category?: 'yc' | 'yx' | 'dd' | 'yk' | 'yt';
   point?: any;
   targetVerificationPointId?: number | string;
+  verificationTimeout?: number;
 }) => {
   const comp = components.value.find(c => c.id === payload.componentId);
   if (!comp) {
@@ -1893,20 +2244,38 @@ const handleDataAssociationSubmit = (payload: {
     // 解绑测点
     if (!comp.data) comp.data = { mapping: {} };
     comp.data.mapping = {};
+    comp.data.useStatic = false;
     if (comp.data.bindings) {
       delete comp.data.bindings.value;
       delete comp.data.bindings.state;
+      delete comp.data.bindings.energy;
     }
     if (comp.data.action && (comp.data.action.type === 'tele-control' || comp.data.action.type === 'tele-regulation')) {
       delete comp.data.action;
     }
+    if ((comp.data as any).control) {
+      delete (comp.data as any).control;
+    }
+    if (comp.customProps) {
+      const staleKeys = [
+        'pointId', 'pointKey', 'yx_id', 'yxId', 'yxPointId',
+        'yc_id', 'ycId', 'ycPointId', 'dd_id', 'ddPointId',
+        'yk_id', 'ykPointId', 'yt_id', 'ytPointId',
+        'category', 'pointCategory', 'deviceId'
+      ];
+      for (const k of staleKeys) {
+        if (k in comp.customProps) delete (comp.customProps as any)[k];
+      }
+    }
     showDataAssociationModal.value = false;
+    invalidateAssociatedPointsCache();
+    syncDatasetFastIndex(datasets.value);
+    scadaLiveTick.value++;
     recordHistory();
     return;
   }
 
   if (!comp.data) comp.data = { mapping: {} };
-  if (!comp.data.mapping) comp.data.mapping = {};
   if (!comp.data.bindings) comp.data.bindings = {};
 
   const datasetId = payload.datasetId || 'ds-substation-scada';
@@ -1917,11 +2286,33 @@ const handleDataAssociationSubmit = (payload: {
   const category = payload.category || 'yc';
 
   comp.data.datasetId = datasetId;
+  comp.data.useStatic = false;
+  delete comp.data.bindings.energy;
+
+  if (comp.customProps) {
+    const staleKeys = [
+      'pointId', 'pointKey', 'yx_id', 'yxId', 'yxPointId',
+      'yc_id', 'ycId', 'ycPointId', 'dd_id', 'ddPointId',
+      'yk_id', 'ykPointId', 'yt_id', 'ytPointId',
+      'category', 'pointCategory', 'deviceId'
+    ];
+    for (const k of staleKeys) {
+      if (k in comp.customProps) delete (comp.customProps as any)[k];
+    }
+  }
+
+  const clearActionAndControl = () => {
+    if (comp.data?.action && (comp.data.action.type === 'tele-control' || comp.data.action.type === 'tele-regulation')) {
+      delete comp.data.action;
+    }
+    if ((comp.data as any)?.control) {
+      delete (comp.data as any).control;
+    }
+  };
 
   if (category === 'yc') {
     const pointKey = `${deviceId}_YC_${pointId}`;
     comp.data.mapping = {
-      ...comp.data.mapping,
       deviceId,
       deviceName: payload.deviceName,
       pointCategory: 'telemetry',
@@ -1930,10 +2321,9 @@ const handleDataAssociationSubmit = (payload: {
       valueKey: pointKey,
       unit: ''
     };
-    comp.data.bindings = {
-      ...comp.data.bindings,
-      value: pointKey
-    };
+    delete comp.data.bindings.state;
+    comp.data.bindings.value = pointKey;
+    clearActionAndControl();
     const initialVal = resolveDataPointValue(datasets.value, datasetId, pointKey, 0);
     comp.data.value = initialVal;
     if (comp.customProps) {
@@ -1942,7 +2332,6 @@ const handleDataAssociationSubmit = (payload: {
   } else if (category === 'yx') {
     const pointKey = `${deviceId}_YX_${pointId}`;
     comp.data.mapping = {
-      ...comp.data.mapping,
       deviceId,
       deviceName: payload.deviceName,
       pointCategory: 'teleSignal',
@@ -1950,10 +2339,9 @@ const handleDataAssociationSubmit = (payload: {
       pointName,
       stateKey: pointKey
     };
-    comp.data.bindings = {
-      ...comp.data.bindings,
-      state: pointKey
-    };
+    delete comp.data.bindings.value;
+    comp.data.bindings.state = pointKey;
+    clearActionAndControl();
     const initialVal = resolveDataPointValue(datasets.value, datasetId, pointKey, 0);
     comp.data.state = initialVal;
     comp.data.value = initialVal;
@@ -1967,7 +2355,6 @@ const handleDataAssociationSubmit = (payload: {
   } else if (category === 'dd') {
     const pointKey = `${deviceId}_DD_${pointId}`;
     comp.data.mapping = {
-      ...comp.data.mapping,
       deviceId,
       deviceName: payload.deviceName,
       pointCategory: 'energy',
@@ -1976,19 +2363,16 @@ const handleDataAssociationSubmit = (payload: {
       valueKey: pointKey,
       unit: ''
     };
-    comp.data.bindings = {
-      ...comp.data.bindings,
-      value: pointKey
-    };
+    delete comp.data.bindings.state;
+    comp.data.bindings.value = pointKey;
+    clearActionAndControl();
     const initialVal = resolveDataPointValue(datasets.value, datasetId, pointKey, 0);
     comp.data.value = initialVal;
     if (comp.customProps) {
       comp.customProps.value = initialVal;
     }
   } else if (category === 'yk') {
-    const ykKey = `${deviceId}_YK_${pointId}`;
     comp.data.mapping = {
-      ...comp.data.mapping,
       deviceId,
       deviceName: payload.deviceName,
       pointCategory: 'teleControl',
@@ -2010,19 +2394,33 @@ const handleDataAssociationSubmit = (payload: {
       targetVerificationType: 'yx',
       verificationTimeout: payload.verificationTimeout || 10
     };
+    if ((comp.data as any).control) {
+      delete (comp.data as any).control;
+    }
+    delete comp.data.bindings.value;
     if (payload.targetVerificationPointId) {
+      const fbYxId = Number(payload.targetVerificationPointId);
       const yxKey = `${deviceId}_YX_${payload.targetVerificationPointId}`;
-      comp.data.mapping.targetYxPointId = Number(payload.targetVerificationPointId);
+      comp.data.mapping.targetYxPointId = fbYxId;
       comp.data.mapping.stateKey = yxKey;
-      comp.data.bindings = {
-        ...comp.data.bindings,
-        state: yxKey
-      };
+      comp.data.bindings.state = yxKey;
+      const initialVal = rawYxValues.has(fbYxId)
+        ? rawYxValues.get(fbYxId)
+        : resolveDataPointValue(datasets.value, datasetId, yxKey, 0);
+      comp.data.state = initialVal;
+      comp.data.value = initialVal;
+      if (comp.customProps) {
+        comp.customProps.state = initialVal;
+        comp.customProps.value = initialVal;
+      }
+      if (comp.states && comp.states.length > 0) {
+        comp.activeState = String(initialVal);
+      }
+    } else {
+      delete comp.data.bindings.state;
     }
   } else if (category === 'yt') {
-    const ytKey = `${deviceId}_YT_${pointId}`;
     comp.data.mapping = {
-      ...comp.data.mapping,
       deviceId,
       deviceName: payload.deviceName,
       pointCategory: 'teleRegulation',
@@ -2044,16 +2442,17 @@ const handleDataAssociationSubmit = (payload: {
       targetVerificationType: 'yc',
       verificationTimeout: payload.verificationTimeout || 10
     };
+    if ((comp.data as any).control) {
+      delete (comp.data as any).control;
+    }
     comp.data.useStatic = false;
+    delete comp.data.bindings.state;
     if (payload.targetVerificationPointId) {
       const fbYcId = Number(payload.targetVerificationPointId);
       const ycKey = `${deviceId}_YC_${payload.targetVerificationPointId}`;
       comp.data.mapping.targetYcPointId = fbYcId;
       comp.data.mapping.valueKey = ycKey;
-      comp.data.bindings = {
-        ...comp.data.bindings,
-        value: ycKey
-      };
+      comp.data.bindings.value = ycKey;
       const initialVal = rawYcValues.has(fbYcId)
         ? rawYcValues.get(fbYcId)
         : resolveDataPointValue(datasets.value, datasetId, ycKey, 0);
@@ -2061,6 +2460,8 @@ const handleDataAssociationSubmit = (payload: {
       if (comp.customProps) {
         comp.customProps.value = initialVal;
       }
+    } else {
+      delete comp.data.bindings.value;
     }
   }
 
@@ -2107,6 +2508,14 @@ const handleBatchAssociationSubmit = (mappings: Array<{
     const category = m.category;
 
     comp.data.datasetId = datasetId;
+    comp.data.useStatic = false;
+    if (comp.customProps) {
+      delete comp.customProps.pointId;
+      delete comp.customProps.pointKey;
+      delete comp.customProps.yx_id;
+      delete comp.customProps.yxId;
+      delete comp.customProps.deviceId;
+    }
 
     if (category === 'yc') {
       const pointKey = `${deviceId}_YC_${pointId}`;
@@ -2342,50 +2751,47 @@ onMounted(async () => {
     return;
   }
 
-  // 1. 启动时自动扫描并读取 graph 目录下的所有独立大屏 JSON 文件 (确保至少有一个合规文件)
-  try {
-    const res = await loadScreensFromDisk();
-    if (res.success && res.screens && res.screens.length > 0) {
-      screens.value = res.screens;
-      storageDirectory.value = res.storageDir || 'graph';
-      diskFileCount.value = res.screens.length;
-      if (res.indexScreen?.indexScreenId || res.indexScreen?.indexScreenName) {
-        indexScreenId.value = res.indexScreen.indexScreenId || '';
-        indexScreenName.value = res.indexScreen.indexScreenName || '';
-        try {
-          localStorage.setItem('scada_index_screen_id', indexScreenId.value);
-          localStorage.setItem('scada_index_screen_name', indexScreenName.value);
-        } catch {}
-      }
-      // 检索并应用 cfg/base.json 中的 SCREEN_ORDER
-      await reloadAndApplyScreenOrder();
-      try {
-        const baseCfg = await fetchBaseConfig();
-        if (!baseCfg?.SCREEN_ORDER || baseCfg.SCREEN_ORDER.length === 0) {
-          await saveScreenOrder(screens.value.map(s => s.name));
-        }
-      } catch {}
+  const yieldMainThread = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
-      // 匹配已配置的主索引大屏作为初始界面，否则取首个大屏
-      let targetScreen = res.screens[0];
+  // 1. 启动时并行拉取 cfg/base.json 与 graph 目录真实大屏 JSON（避免首次渲染闪现默认画面或默认图标）
+  try {
+    const [res] = await Promise.all([
+      loadScreensFromDisk(),
+      fetchBaseConfig().catch(() => null)
+    ]);
+    if (res.success && res.screens && res.screens.length > 0) {
+      storageDirectory.value = res.storageDir || 'graph';
+      const reconciledScreens = await applyReconciledGraphScreens(res.screens, res.indexScreen, res.renamedHints);
+
+      // 匹配已配置的主索引大屏作为初始界面，否则取排序后的首个真实画面
+      let targetScreen = reconciledScreens[0];
       if (indexScreenId.value || indexScreenName.value) {
-        const matched = res.screens.find(s => 
+        const matched = reconciledScreens.find(s =>
           (indexScreenId.value && s.id === indexScreenId.value) ||
           (indexScreenName.value && s.name.trim().toLowerCase() === indexScreenName.value.trim().toLowerCase())
         );
         if (matched) targetScreen = matched;
       }
       activeScreenId.value = targetScreen.id;
-      screen.value = JSON.parse(JSON.stringify(targetScreen.screen));
-      components.value = JSON.parse(JSON.stringify(targetScreen.components));
       selectedIds.value = [];
 
-      // 初始化实时监控独立大屏状态（加载已发布保存大屏）
-      monitorActiveScreenId.value = targetScreen.id;
-      monitorScreen.value = JSON.parse(JSON.stringify(targetScreen.screen));
-      monitorComponents.value = JSON.parse(JSON.stringify(targetScreen.components));
+      if (standaloneModuleId.value === 'monitor-screen') {
+        // 监控运行独立进程仅需初始化监控视图，无需额外深拷贝编辑器大屏数据
+        monitorActiveScreenId.value = targetScreen.id;
+        monitorScreen.value = targetScreen.screen;
+        monitorComponents.value = targetScreen.components;
+      } else if (standaloneModuleId.value === 'graphic-editor') {
+        screen.value = JSON.parse(JSON.stringify(targetScreen.screen));
+        components.value = JSON.parse(JSON.stringify(targetScreen.components));
+      } else {
+        screen.value = JSON.parse(JSON.stringify(targetScreen.screen));
+        components.value = JSON.parse(JSON.stringify(targetScreen.components));
+        monitorActiveScreenId.value = targetScreen.id;
+        monitorScreen.value = JSON.parse(JSON.stringify(targetScreen.screen));
+        monitorComponents.value = JSON.parse(JSON.stringify(targetScreen.components));
+      }
 
-      showDiskNotification(`已自动加载 graph/ 目录: 共 ${res.screens.length} 个合规 JSON 大屏`);
+      showDiskNotification(`已自动加载 graph/ 目录: 共 ${reconciledScreens.length} 个合规 JSON 画面`);
     }
   } catch (err) {
     console.warn('[SCADA] 扫描 graph 磁盘大屏失败，回退到默认大屏:', err);
@@ -2393,15 +2799,21 @@ onMounted(async () => {
     isBootLoading.value = false;
   }
 
-  // 2. 启动时自动检索并加载 cell/ 目录下的所有独立自定义图元 JSON 文件
-  try {
-    const loadedCells = await refreshCustomSymbolsFromDisk();
-    if (loadedCells && loadedCells.length > 0) {
-      console.log(`[SCADA] 启动已检索并同步 cell/ 目录: 共 ${loadedCells.length} 个规范化图元 JSON`);
+  await yieldMainThread();
+
+  // 2. 启动时自动检索并加载 cell/ 目录下的所有独立自定义图元 JSON 文件（仅编辑工作台需要，避免监控运行冗余 IPC/克隆）
+  if (standaloneModuleId.value !== 'monitor-screen') {
+    try {
+      const loadedCells = await refreshCustomSymbolsFromDisk();
+      if (loadedCells && loadedCells.length > 0) {
+        console.log(`[SCADA] 启动已检索并同步 cell/ 目录: 共 ${loadedCells.length} 个规范化图元 JSON`);
+      }
+    } catch (err) {
+      console.warn('[SCADA] 自动检索 cell/ 目录图元失败:', err);
     }
-  } catch (err) {
-    console.warn('[SCADA] 自动检索 cell/ 目录图元失败:', err);
   }
+
+  await yieldMainThread();
 
   // 3. 启动时自动检索并加载 data/ 目录下的所有独立数据集与装置点表 JSON 文件 (支持 C++ 程序 A 写入持久化)
   try {
@@ -2415,6 +2827,8 @@ onMounted(async () => {
     console.warn('[SCADA] 自动加载 data/ 目录数据集失败:', err);
   }
 
+  await yieldMainThread();
+
   // 4. 启动时加载本地持久化 scada_config.json 测点配置树，并自动发起请求向后台接口获取最新测点配置同步点表
   try {
     await loadLocalScadaConfigFile();
@@ -2422,12 +2836,15 @@ onMounted(async () => {
     console.warn('[SCADA] 启动加载本地 scada_config.json 失败:', err);
   }
 
+  await yieldMainThread();
+
   // 每次程序启动时，自动调用发起一次获取配置请求，自动同步后台点表 (免去工程师手动点击获取配置)
   // 注：实时数据独立子模块严格从静态 scada_config.json 读取点表配置，不在启动时重复拉取全量 /api/scada/config
   if (standaloneModuleId.value !== 'realtime-data') {
     try {
       const cfgRes = await fetchScadaConfig();
       if (cfgRes.success && cfgRes.data && cfgRes.data.length > 0) {
+        await yieldMainThread();
         const syncedDatasets = convertFacilitiesToDatasets(scadaFacilities.value);
         if (syncedDatasets && syncedDatasets.length > 0) {
           datasets.value = syncedDatasets;
@@ -2440,8 +2857,10 @@ onMounted(async () => {
     }
   }
 
-  recordHistory();
-  fitToScreen();
+  if (standaloneModuleId.value !== 'monitor-screen') {
+    recordHistory();
+    fitToScreen();
+  }
 
   simulationTimer = null;
 
@@ -2466,11 +2885,13 @@ onMounted(async () => {
   window.addEventListener('datav:jump:screen', handleGlobalJumpEvent);
   window.addEventListener('scada:open:control', handleGlobalScadaControlEvent);
 
-  // 跨窗口/跨模块画面变更同步监听：图形编辑界面保存后，实时监控运行模块自动彻底重载最新大屏
+  // 跨窗口/跨模块画面变更同步监听：图形编辑界面保存/重命名后，实时监控运行模块自动彻底重载最新画面
   if (typeof window !== 'undefined' && (window as any).electronAPI?.onScreensUpdated) {
     cleanupScreensUpdated = (window as any).electronAPI.onScreensUpdated(async (info: any) => {
       console.log('[SCADA] 监听到全局大屏工程更新通知:', info);
-      await reloadMonitorFromDiskInternal(undefined, false);
+      if (standaloneModuleId.value !== 'graphic-editor') {
+        await reloadMonitorFromDiskInternal(undefined, false);
+      }
     });
   }
 
@@ -2481,7 +2902,9 @@ onMounted(async () => {
       screensBroadcastChannel.onmessage = async (event) => {
         if (event.data?.type === 'screen-saved') {
           console.log('[SCADA Web] 收到 BroadcastChannel 画面保存通知:', event.data);
-          await reloadMonitorFromDiskInternal(undefined, false);
+          if (standaloneModuleId.value !== 'graphic-editor') {
+            await reloadMonitorFromDiskInternal(undefined, false);
+          }
         }
       };
     } catch {}
@@ -2658,7 +3081,6 @@ onBeforeUnmount(() => {
         <span class="w-2.5 h-2.5 rounded-full bg-sky-600"></span>
         <span>系统菜单</span>
       </span>
-      <span class="text-[12px] text-[#d81e06] font-bold">KND科能达</span>
     </div>
 
     <!-- 菜单项列表 (监控运行 / 图形编辑 / 全站告警 / 历史曲线 / 历史告警 / 综合报表) -->
@@ -2689,16 +3111,30 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- 底部退出 -->
-    <div class="py-1 bg-[#e5decb] border-t border-[#ded5bf] shrink-0">
+    <!-- 底部操作区：用户登录 / 退出登录 + 退出程序 -->
+    <div class="bg-[#e5decb] border-t border-[#ded5bf] divide-y divide-[#ded5bf] shrink-0">
+      <button
+        @mousedown.left.prevent="handleUserActionFromMenu(isLoggedIn ? 'logout' : 'open:login')"
+        @click="handleUserActionFromMenu(isLoggedIn ? 'logout' : 'open:login')"
+        class="w-full px-3.5 py-2.5 text-left flex items-center justify-between transition-colors cursor-pointer text-[14px] font-medium whitespace-nowrap"
+        :class="isLoggedIn ? 'hover:bg-amber-50 text-amber-700 hover:text-amber-800' : 'hover:bg-[#dcd3bc] text-sky-700 hover:text-sky-800'"
+        :title="isLoggedIn ? `退出当前登录 (${currentUser.name})` : '打开用户登录窗口'"
+      >
+        <div class="flex items-center gap-2.5 min-w-0">
+          <LogOut v-if="isLoggedIn" class="w-4 h-4 shrink-0 text-amber-600" />
+          <User v-else class="w-4 h-4 shrink-0 text-sky-600" />
+          <span class="whitespace-nowrap">{{ isLoggedIn ? '退出登录' : '用户登录' }}</span>
+        </div>
+        <span v-if="isLoggedIn" class="text-[12px] text-slate-600 truncate max-w-[96px]">{{ currentUser.name }}</span>
+      </button>
       <button
         @click="handleExitApp"
-        class="w-full px-3.5 py-2.5 text-left hover:bg-rose-50 text-rose-600 hover:text-rose-700 flex items-center justify-between transition-colors cursor-pointer text-[14px] font-medium"
+        class="w-full px-3.5 py-2.5 text-left hover:bg-rose-50 text-rose-600 hover:text-rose-700 flex items-center justify-between transition-colors cursor-pointer text-[14px] font-medium whitespace-nowrap"
         title="安全退出系统"
       >
         <div class="flex items-center gap-2.5">
-          <Power class="w-4.5 h-4.5 text-rose-500" />
-          <span>退出程序</span>
+          <Power class="w-4 h-4 shrink-0 text-rose-500" />
+          <span class="whitespace-nowrap">退出程序</span>
         </div>
         <span class="text-[12px] text-rose-400 font-mono">Alt+F4</span>
       </button>
@@ -2706,25 +3142,27 @@ onBeforeUnmount(() => {
   </div>
 
   <!-- -2. 专用用户菜单弹出窗口模式 (深瑞架构：由 Electron 向上弹出的独立轻量级无边框窗口，位于右下角，保证最上层显示，直角设计杜绝黑角) -->
-  <div v-else-if="isUserMenuOnly" class="h-screen w-screen bg-[#f2eee3] border-2 border-[#b8ad96] rounded-none shadow-2xl text-slate-800 flex flex-col justify-between overflow-hidden select-none p-0 box-border tracking-wide font-sans">
+  <div v-else-if="isUserMenuOnly" class="h-screen w-screen bg-[#f2eee3] border-2 border-[#b8ad96] rounded-none shadow-2xl text-slate-800 flex flex-col overflow-hidden select-none p-0 box-border tracking-wide font-sans">
     <div class="px-3.5 py-2.5 bg-[#e5decb] border-b border-[#ded5bf] shrink-0">
-      <div class="font-bold text-[14.5px] text-slate-900">{{ isLoggedIn ? currentUser.name : '未登录' }}</div>
+      <div class="font-bold text-[14px] leading-5 text-slate-900 whitespace-nowrap truncate">{{ isLoggedIn ? currentUser.name : '未登录' }}</div>
     </div>
-    <div class="py-1 flex-1 flex flex-col justify-center divide-y divide-[#ded5bf]">
+    <div class="divide-y divide-[#ded5bf]">
       <button
+        @mousedown.left.prevent="handleUserActionFromMenu('open:login')"
         @click="handleUserActionFromMenu('open:login')"
-        class="w-full px-3.5 py-2.5 text-left hover:bg-[#e4dcce] flex items-center gap-2.5 cursor-pointer text-slate-800 font-medium text-[14px]"
+        class="w-full h-11 px-3.5 text-left hover:bg-[#e4dcce] flex items-center gap-2.5 cursor-pointer text-slate-800 font-medium text-[14px] whitespace-nowrap"
       >
-        <User class="w-4.5 h-4.5 text-sky-600 stroke-[2]" />
-        <span>{{ isLoggedIn ? '切换用户' : '用户登录' }}</span>
+        <User class="w-4 h-4 shrink-0 text-sky-600 stroke-[2]" />
+        <span class="whitespace-nowrap">{{ isLoggedIn ? '切换用户' : '用户登录' }}</span>
       </button>
       <button
         v-if="isLoggedIn"
+        @mousedown.left.prevent="handleUserActionFromMenu('logout')"
         @click="handleUserActionFromMenu('logout')"
-        class="w-full px-3.5 py-2.5 text-left hover:bg-rose-50 text-rose-600 flex items-center gap-2.5 cursor-pointer font-medium text-[14px]"
+        class="w-full h-11 px-3.5 text-left hover:bg-rose-50 text-rose-600 flex items-center gap-2.5 cursor-pointer font-medium text-[14px] whitespace-nowrap"
       >
-        <LogOut class="w-4.5 h-4.5 text-rose-500 stroke-[2]" />
-        <span>注销登录</span>
+        <LogOut class="w-4 h-4 shrink-0 text-rose-500 stroke-[2]" />
+        <span class="whitespace-nowrap">注销登录</span>
       </button>
     </div>
   </div>
@@ -2747,9 +3185,15 @@ onBeforeUnmount(() => {
 
   <!-- 1. 独立子模块窗口模式 (深瑞架构：由 Electron 打开独立操作系统窗口时直接全屏渲染对应子模块，留出底栏 44px 空间，彻底防止画面列表被遮挡) -->
   <div v-else-if="standaloneModuleId" class="fixed top-0 left-0 right-0 bottom-11 overflow-hidden bg-[#edf0f5] text-slate-900 font-sans select-none">
+    <!-- 等待 Electron 主进程登录态同步完成，杜绝已登录打开子模块时登录/切换用户弹框一闪而过 -->
+    <div
+      v-if="!isAuthReady && !canAccessModule(standaloneModuleId)"
+      class="w-full h-full"
+      :style="{ backgroundColor: standaloneModuleId === 'graphic-editor' ? '#0b132b' : '#080f1e' }"
+    />
     <!-- 未登录时除监控预览与实时告警外均提示需登录 -->
     <LoginModal
-      v-if="!canAccessModule(standaloneModuleId)"
+      v-else-if="!canAccessModule(standaloneModuleId)"
       :notice="`当前未登录，仅支持监控预览与实时告警，请先登录后再打开${MODULE_TITLES[standaloneModuleId] || '该模块'}！`"
       @close="closeStandaloneModule(standaloneModuleId)"
       @success="() => {}"
@@ -2757,28 +3201,39 @@ onBeforeUnmount(() => {
     />
 
     <!-- 监控运行 -->
-    <PreviewScreen
-      v-else-if="standaloneModuleId === 'monitor-screen'"
-      :screen="monitorScreen"
-      :components="monitorComponents"
-      :datasets="datasets"
-      :isStreaming="isStreaming"
-      :screens="screens"
-      :activeScreenId="monitorActiveScreenId"
-      :indexScreenId="indexScreenId"
-      :indexScreenName="indexScreenName"
-      :isEmbedded="true"
-      :reloadKey="monitorReloadKey"
-      @close="closeStandaloneModule('monitor-screen')"
-      @exit:to-editor="handleExitMonitorToEditor"
-      @toggle:streaming="isStreaming = !isStreaming"
-      @switch:screen="handleMonitorSwitchScreen"
-      @reload:current-screen="handleReloadCurrentMonitorScreen"
-      @logout="handleLogout"
-      @open:alarm="openWindow('alarm-window')"
-      @open:window="openWindow"
-      @reorder:screens="handleReorderScreens"
-    />
+    <div v-else-if="standaloneModuleId === 'monitor-screen'" class="w-full h-full relative bg-[#080f1e] overflow-hidden">
+      <PreviewScreen
+        v-if="!isBootLoading"
+        :screen="monitorScreen"
+        :components="monitorComponents"
+        :datasets="datasets"
+        :isStreaming="isStreaming"
+        :screens="screens"
+        :activeScreenId="monitorActiveScreenId"
+        :indexScreenId="indexScreenId"
+        :indexScreenName="indexScreenName"
+        :isEmbedded="true"
+        :reloadKey="monitorReloadKey"
+        @close="closeStandaloneModule('monitor-screen')"
+        @exit:to-editor="handleExitMonitorToEditor"
+        @toggle:streaming="isStreaming = !isStreaming"
+        @switch:screen="handleMonitorSwitchScreen"
+        @reload:current-screen="handleReloadCurrentMonitorScreen"
+        @logout="handleLogout"
+        @open:alarm="openWindow('alarm-window')"
+        @open:window="openWindow"
+        @reorder:screens="handleReorderScreens"
+      />
+      <div
+        v-if="isBootLoading"
+        class="absolute inset-0 bg-[#080f1e] z-50 flex flex-col items-center justify-center select-none pointer-events-none"
+      >
+        <div class="text-sm font-medium tracking-wider text-slate-300 mb-3">系统就绪载入中...</div>
+        <div class="w-48 h-1 bg-[#1e293b] rounded-full overflow-hidden relative">
+          <div class="absolute inset-y-0 left-0 bg-[#0284c7] rounded-full w-2/5 animate-pulse" />
+        </div>
+      </div>
+    </div>
 
     <!-- 图形编辑工作台 -->
     <div v-else-if="standaloneModuleId === 'graphic-editor'" class="w-full h-full flex flex-col bg-slate-100 text-slate-800 overflow-hidden font-sans select-none">
@@ -3536,7 +3991,6 @@ onBeforeUnmount(() => {
       @cascade:windows="cascadeWindows"
       @minimize:all="minimizeAll"
       @restore:all="restoreAll"
-      @toggle:sound="() => {}"
       @logout="handleLogout"
       @switch:user="showLoginModal = true"
       @open:login="showLoginModal = true"
@@ -3685,11 +4139,14 @@ onBeforeUnmount(() => {
       >
         <div
           v-if="diskNotification"
-          class="fixed bottom-12 right-6 z-[999999] px-3.5 py-2 rounded-lg bg-[#071328]/95 border border-cyan-400/60 shadow-[0_0_20px_rgba(0,242,255,0.25)] flex items-center gap-2.5 text-xs text-cyan-200 font-mono backdrop-blur-md"
+          class="fixed bottom-14 right-6 z-[999999] px-5 py-3.5 min-w-[300px] max-w-[540px] rounded-md bg-[#f2eee3] border-2 border-[#8c826d] border-l-4 border-l-sky-700 shadow-xl flex items-center gap-3 font-sans select-none"
         >
-          <HardDrive class="w-4 h-4 text-cyan-400 shrink-0" />
-          <span>{{ diskNotification }}</span>
+          <HardDrive class="w-5 h-5 text-sky-700 shrink-0 stroke-[2]" />
+          <span class="text-[14px] leading-snug font-medium text-slate-900 tracking-normal">{{ diskNotification }}</span>
         </div>
       </transition>
     </div>
+
+    <!-- 全局打印机检索与选择弹窗 (支持独立子窗口与 MDI 工作区所有模块，自带 print:hidden) -->
+    <PrinterSelectModal />
 </template>

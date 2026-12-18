@@ -1,4 +1,4 @@
-import { ref, shallowRef } from 'vue';
+import { ref, shallowRef, markRaw } from 'vue';
 import {
   ScadaFacilityNode,
   ScadaBayNode,
@@ -16,7 +16,8 @@ import {
   ScadaRealtimeDdItem,
   DatasetItem,
   ScadaDeviceItem,
-  ScreenComponent
+  ScreenComponent,
+  ScadaUserItem
 } from '../types';
 
 // ============================================================================
@@ -412,31 +413,37 @@ function seedRawCache(facilities: ScadaFacilityNode[]) {
     (fac.bays || []).forEach(bay => {
       (bay.devices || bay.cb_devices || []).forEach(dev => {
         (dev.yc_list || dev.yc_points || []).forEach(yc => {
+          const pointId = Number(yc.id);
+          if (isNaN(pointId) || pointId <= 0) return;
           const val = yc.val ?? yc.value ?? 0;
-          const quality = yc.status ?? 0;
-          rawYcValues.set(yc.id, val);
-          rawYcQuality.set(yc.id, quality);
-          cachedRealtimeYc.set(yc.id, { id: yc.id, val, status: quality });
-          notifyPointChanged(yc.id, val);
-          notifyPointQualityChanged(yc.id, quality);
+          const quality = yc.status !== undefined ? Number(yc.status) : 0;
+          rawYcValues.set(pointId, val);
+          rawYcQuality.set(pointId, quality);
+          cachedRealtimeYc.set(pointId, { id: pointId, val, status: quality });
+          notifyPointChanged(pointId, val);
+          notifyPointQualityChanged(pointId, quality);
         });
         (dev.yx_list || dev.yx_points || []).forEach(yx => {
+          const pointId = Number(yx.id);
+          if (isNaN(pointId) || pointId <= 0) return;
           const val = yx.val ?? yx.value ?? 0;
-          const quality = yx.status ?? 0;
-          rawYxValues.set(yx.id, val);
-          rawYxQuality.set(yx.id, quality);
-          cachedRealtimeYx.set(yx.id, { id: yx.id, val, status: quality, q: yx.q ?? 0 });
-          notifyPointChanged(yx.id, val);
-          notifyPointQualityChanged(yx.id, quality);
+          const quality = yx.status !== undefined ? Number(yx.status) : 0;
+          rawYxValues.set(pointId, val);
+          rawYxQuality.set(pointId, quality);
+          cachedRealtimeYx.set(pointId, { id: pointId, val, status: quality, q: yx.q ?? 0 });
+          notifyPointChanged(pointId, val);
+          notifyPointQualityChanged(pointId, quality);
         });
         (dev.dd_list || dev.dd_points || []).forEach(dd => {
+          const pointId = Number(dd.id);
+          if (isNaN(pointId) || pointId <= 0) return;
           const val = dd.val ?? dd.value ?? 0;
-          const quality = dd.status ?? 0;
-          rawDdValues.set(dd.id, val);
-          rawDdQuality.set(dd.id, quality);
-          cachedRealtimeDd.set(dd.id, { id: dd.id, val, status: quality });
-          notifyPointChanged(dd.id, val);
-          notifyPointQualityChanged(dd.id, quality);
+          const quality = dd.status !== undefined ? Number(dd.status) : 0;
+          rawDdValues.set(pointId, val);
+          rawDdQuality.set(pointId, quality);
+          cachedRealtimeDd.set(pointId, { id: pointId, val, status: quality });
+          notifyPointChanged(pointId, val);
+          notifyPointQualityChanged(pointId, quality);
         });
       });
     });
@@ -669,21 +676,61 @@ export async function loadLocalScadaConfigFile(): Promise<boolean> {
 /**
  * Persist config to local scada_config.json
  */
-export async function saveLocalScadaConfigFile(facilities: ScadaFacilityNode[]): Promise<boolean> {
+export async function saveLocalScadaConfigFile(
+  facilities: ScadaFacilityNode[],
+  alreadySanitized = false
+): Promise<boolean> {
   try {
-    const cleanData = sanitizeFacilities(facilities);
-    const jsonStr = JSON.stringify(cleanData, null, 2);
+    const cleanData = alreadySanitized ? facilities : sanitizeFacilities(facilities);
+    // 持久化到磁盘时去除重复别名字段（加载时 sanitizeFacilities 会自动补齐），大幅缩小 JSON 体积并缩短 stringify 阻塞
+    const compactData = cleanData.map(fac => ({
+      id: fac.id,
+      fac_id: fac.fac_id,
+      name: fac.name,
+      fac_name: fac.fac_name,
+      alias: fac.alias,
+      bays: (fac.bays || []).map(bay => ({
+        id: bay.id,
+        bay_id: bay.bay_id,
+        name: bay.name,
+        bay_name: bay.bay_name,
+        alias: bay.alias,
+        type: bay.type,
+        devices: (bay.devices || bay.cb_devices || []).map(dev => ({
+          id: dev.id,
+          dev_id: dev.dev_id,
+          name: dev.name,
+          dev_name: dev.dev_name,
+          alias: dev.alias,
+          cbty: dev.cbty,
+          cbty_name: dev.cbty_name,
+          state: dev.state,
+          status: dev.status,
+          yc_list: dev.yc_list || dev.yc_points || [],
+          yx_list: dev.yx_list || dev.yx_points || [],
+          yk_list: dev.yk_list || dev.yk_points || [],
+          yt_list: dev.yt_list || dev.yt_points || [],
+          dd_list: dev.dd_list || dev.dd_points || []
+        }))
+      }))
+    }));
+    const jsonStr = JSON.stringify(compactData);
 
     const electronScada = (typeof window !== 'undefined' && ((window as any).electronAPI?.scada || (window as any).electron?.scada));
+    let savedToDisk = false;
     if (electronScada?.saveConfigFile) {
       const res = await electronScada.saveConfigFile(jsonStr);
       if (res && res.success) {
+        savedToDisk = true;
         console.log('[SCADA] 成功将测点配置写入磁盘文件: data/scada_config.json');
       }
     }
 
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(STORAGE_KEY_SCADA_CONFIG, jsonStr);
+    // 在 Electron 模式且已落盘到 data/scada_config.json 时，避免同步写入超大 localStorage 阻塞主线程
+    if (!savedToDisk && typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.setItem(STORAGE_KEY_SCADA_CONFIG, jsonStr);
+      } catch {}
     }
 
     if (typeof BroadcastChannel !== 'undefined') {
@@ -700,6 +747,12 @@ export async function saveLocalScadaConfigFile(facilities: ScadaFacilityNode[]):
   return false;
 }
 
+let inFlightConfigFetchPromise: Promise<{
+  success: boolean;
+  data?: ScadaFacilityNode[];
+  error?: string;
+}> | null = null;
+
 /**
  * Fetch SCADA Config: GET /api/scada/config
  */
@@ -708,55 +761,70 @@ export async function fetchScadaConfig(apiUrl?: string): Promise<{
   data?: ScadaFacilityNode[];
   error?: string;
 }> {
+  if (!apiUrl && inFlightConfigFetchPromise) {
+    return inFlightConfigFetchPromise;
+  }
+
   const baseUrl = (apiUrl || getScadaApiBaseUrl()).replace(/\/+$/, '');
   const url = baseUrl ? `${baseUrl}/api/scada/config?pretty=1` : '/api/scada/config?pretty=1';
 
-  isConfigLoading.value = true;
-  scadaApiErrorMessage.value = '';
+  const runFetch = async () => {
+    isConfigLoading.value = true;
+    scadaApiErrorMessage.value = '';
 
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 6000);
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 6000);
 
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: { 'Accept': 'application/json', 'Cache-Control': 'no-cache' },
-      cache: 'no-store',
-      signal: controller.signal
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: { 'Accept': 'application/json', 'Cache-Control': 'no-cache' },
+        cache: 'no-store',
+        signal: controller.signal
+      });
+
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        throw new Error(`HTTP Error: ${response.status} ${response.statusText}`);
+      }
+
+      const resJson: any = await response.json();
+      const rawFacs = resJson?.facilities || resJson?.data || (Array.isArray(resJson) ? resJson : []);
+
+      if (Array.isArray(rawFacs) && rawFacs.length > 0) {
+        const cleanList = sanitizeFacilities(rawFacs);
+        scadaFacilities.value = cleanList;
+        seedRawCache(cleanList);
+        rebuildScadaPointLookupMap();
+        invalidateAssociatedPointsCache();
+
+        await saveLocalScadaConfigFile(cleanList, true);
+
+        scadaApiConnStatus.value = 'connected';
+        scadaApiErrorMessage.value = '';
+        return { success: true, data: cleanList };
+      } else {
+        throw new Error(resJson?.msg || 'SCADA 配置返回为空或格式异常');
+      }
+    } catch (err: any) {
+      const msg = err?.name === 'AbortError' ? '请求配置超时' : (err?.message || '无法连接 SCADA 配置接口');
+      scadaApiConnStatus.value = 'disconnected';
+      scadaApiErrorMessage.value = msg;
+      return { success: false, error: msg };
+    } finally {
+      isConfigLoading.value = false;
+    }
+  };
+
+  if (!apiUrl) {
+    inFlightConfigFetchPromise = runFetch().finally(() => {
+      inFlightConfigFetchPromise = null;
     });
-
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      throw new Error(`HTTP Error: ${response.status} ${response.statusText}`);
-    }
-
-    const resJson: any = await response.json();
-    const rawFacs = resJson?.facilities || resJson?.data || (Array.isArray(resJson) ? resJson : []);
-
-    if (Array.isArray(rawFacs) && rawFacs.length > 0) {
-      const cleanList = sanitizeFacilities(rawFacs);
-      scadaFacilities.value = cleanList;
-      seedRawCache(cleanList);
-      rebuildScadaPointLookupMap();
-      invalidateAssociatedPointsCache();
-
-      await saveLocalScadaConfigFile(cleanList);
-
-      scadaApiConnStatus.value = 'connected';
-      scadaApiErrorMessage.value = '';
-      return { success: true, data: cleanList };
-    } else {
-      throw new Error(resJson?.msg || 'SCADA 配置返回为空或格式异常');
-    }
-  } catch (err: any) {
-    const msg = err?.name === 'AbortError' ? '请求配置超时' : (err?.message || '无法连接 SCADA 配置接口');
-    scadaApiConnStatus.value = 'disconnected';
-    scadaApiErrorMessage.value = msg;
-    return { success: false, error: msg };
-  } finally {
-    isConfigLoading.value = false;
+    return inFlightConfigFetchPromise;
   }
+
+  return runFetch();
 }
 
 /**
@@ -791,9 +859,9 @@ export async function fetchScadaRealtime(
       },
       cache: 'no-store',
       body: JSON.stringify({
-        yc_ids: req.yc_ids || [],
-        yx_ids: req.yx_ids || [],
-        dd_ids: req.dd_ids || []
+        yc_ids: Array.from(new Set(req.yc_ids || [])),
+        yx_ids: Array.from(new Set(req.yx_ids || [])),
+        dd_ids: Array.from(new Set(req.dd_ids || []))
       }),
       signal: controller.signal
     });
@@ -814,19 +882,22 @@ export async function fetchScadaRealtime(
       // Update YC Cache with strict diff detection (400+ points optimization)
       for (let i = 0; i < yc.length; i++) {
         const item = yc[i];
+        const pointId = Number(item.id);
+        if (isNaN(pointId) || pointId <= 0) continue;
+
         const val = item.val ?? 0;
         const nextStatus = item.status !== undefined ? Number(item.status) : 0;
-        const oldVal = rawYcValues.get(item.id);
-        const oldQuality = rawYcQuality.get(item.id);
+        const oldVal = rawYcValues.get(pointId);
+        const oldQuality = rawYcQuality.get(pointId);
         if (oldVal !== val || oldQuality !== nextStatus) {
-          rawYcValues.set(item.id, val);
-          rawYcQuality.set(item.id, nextStatus);
-          cachedRealtimeYc.set(item.id, item);
+          rawYcValues.set(pointId, val);
+          rawYcQuality.set(pointId, nextStatus);
+          cachedRealtimeYc.set(pointId, { ...item, id: pointId, val, status: nextStatus });
           if (oldVal !== val) {
-            notifyPointChanged(item.id, val);
+            notifyPointChanged(pointId, val);
           }
           if (oldQuality !== nextStatus) {
-            notifyPointQualityChanged(item.id, nextStatus);
+            notifyPointQualityChanged(pointId, nextStatus);
           }
         }
       }
@@ -881,19 +952,22 @@ export async function fetchScadaRealtime(
       // Update DD Cache with strict diff detection and quality tracking
       for (let i = 0; i < dd.length; i++) {
         const item = dd[i];
+        const pointId = Number(item.id);
+        if (isNaN(pointId) || pointId <= 0) continue;
+
         const val = item.val ?? 0;
         const nextStatus = item.status !== undefined ? Number(item.status) : 0;
-        const oldVal = rawDdValues.get(item.id);
-        const oldQuality = rawDdQuality.get(item.id);
+        const oldVal = rawDdValues.get(pointId);
+        const oldQuality = rawDdQuality.get(pointId);
         if (oldVal !== val || oldQuality !== nextStatus) {
-          rawDdValues.set(item.id, val);
-          rawDdQuality.set(item.id, nextStatus);
-          cachedRealtimeDd.set(item.id, item);
+          rawDdValues.set(pointId, val);
+          rawDdQuality.set(pointId, nextStatus);
+          cachedRealtimeDd.set(pointId, { ...item, id: pointId, val, status: nextStatus });
           if (oldVal !== val) {
-            notifyPointChanged(item.id, val);
+            notifyPointChanged(pointId, val);
           }
           if (oldQuality !== nextStatus) {
-            notifyPointQualityChanged(item.id, nextStatus);
+            notifyPointQualityChanged(pointId, nextStatus);
           }
         }
       }
@@ -1036,7 +1110,7 @@ export async function executeClosedLoopControl(options: {
   operator?: string;
   monitor?: string;
   oper_name?: string;
-  prevExecDelayMs?: number; // 预置与执行最小间隔，遥控默认 3000ms，遥调默认 1000ms
+  prevExecDelayMs?: number; // 预置与执行最小间隔，遥控与遥调默认 1000ms
   targetVerificationPointId?: number; // 关联返校校验点
   targetVerificationType?: 'yx' | 'yc'; // 返校点类型
   verificationTimeoutMs?: number; // 校验超时时间毫秒 (默认 30000ms)
@@ -1053,7 +1127,7 @@ export async function executeClosedLoopControl(options: {
   const isYk = options.type === 'yk';
   const operatorName = options.operator ?? options.oper_name ?? '';
   const monitorName = options.monitor ?? '';
-  const defaultDelayMs = isYk ? 3000 : 1000;
+  const defaultDelayMs = 1000;
   const prevExecDelayMs = Math.max(0, options.prevExecDelayMs ?? defaultDelayMs);
 
   // 1. 下发预置 (prev) 如果是标准两步法
@@ -1085,7 +1159,7 @@ export async function executeClosedLoopControl(options: {
       }
     }
 
-    // 预置和执行之间至少间隔 3 秒，让预置状态充分稳定
+    // 预置和执行之间至少间隔 prevExecDelayMs（默认 1 秒），让预置状态充分稳定
     const delaySec = Math.ceil(prevExecDelayMs / 1000);
     for (let s = delaySec; s > 0; s--) {
       options.onProgress?.({
@@ -1211,8 +1285,43 @@ const scadaPointLookupMap = new Map<number, {
   category: 'yc' | 'yx' | 'yk' | 'yt' | 'dd';
 }>();
 
+const scadaDeviceLookupMap = new Map<string, {
+  facility: ScadaFacilityNode;
+  bay: ScadaBayNode;
+  device: ScadaDeviceNode;
+}>();
+
+const scadaYkByVerifIdMap = new Map<number, {
+  yk: ScadaYkItem;
+  device: ScadaDeviceNode;
+  facility: ScadaFacilityNode;
+  bay: ScadaBayNode;
+}>();
+
+const scadaYtByVerifIdMap = new Map<number, {
+  yt: ScadaYtItem;
+  device: ScadaDeviceNode;
+  facility: ScadaFacilityNode;
+  bay: ScadaBayNode;
+}>();
+
+export function findScadaDeviceById(deviceId: string | number): {
+  facility: ScadaFacilityNode;
+  bay: ScadaBayNode;
+  device: ScadaDeviceNode;
+} | undefined {
+  if (deviceId === undefined || deviceId === null || deviceId === '') return undefined;
+  if (scadaPointLookupMap.size === 0 && (scadaFacilities.value?.length || 0) > 0) {
+    rebuildScadaPointLookupMap();
+  }
+  return scadaDeviceLookupMap.get(String(deviceId));
+}
+
 export function rebuildScadaPointLookupMap() {
   scadaPointLookupMap.clear();
+  scadaDeviceLookupMap.clear();
+  scadaYkByVerifIdMap.clear();
+  scadaYtByVerifIdMap.clear();
   const facs = scadaFacilities.value || [];
   for (let f = 0; f < facs.length; f++) {
     const fac = facs[f];
@@ -1222,6 +1331,10 @@ export function rebuildScadaPointLookupMap() {
       const devs = bay.devices || bay.cb_devices || [];
       for (let d = 0; d < devs.length; d++) {
         const dev = devs[d];
+        const devKey = String(dev.dev_id || dev.id || '');
+        if (devKey && !scadaDeviceLookupMap.has(devKey)) {
+          scadaDeviceLookupMap.set(devKey, { facility: fac, bay, device: dev });
+        }
         (dev.yc_list || dev.yc_points || []).forEach(yc => {
           if (typeof yc.id === 'number') scadaPointLookupMap.set(yc.id, { facility: fac, bay, device: dev, point: yc, category: 'yc' });
         });
@@ -1230,9 +1343,17 @@ export function rebuildScadaPointLookupMap() {
         });
         (dev.yk_list || dev.yk_points || []).forEach(yk => {
           if (typeof yk.id === 'number') scadaPointLookupMap.set(yk.id, { facility: fac, bay, device: dev, point: yk, category: 'yk' });
+          const verifId = Number(yk.targetVerificationPointId);
+          if (!isNaN(verifId) && verifId > 0 && !scadaYkByVerifIdMap.has(verifId)) {
+            scadaYkByVerifIdMap.set(verifId, { yk, device: dev, facility: fac, bay });
+          }
         });
         (dev.yt_list || dev.yt_points || []).forEach(yt => {
           if (typeof yt.id === 'number') scadaPointLookupMap.set(yt.id, { facility: fac, bay, device: dev, point: yt, category: 'yt' });
+          const verifId = Number(yt.targetVerificationPointId);
+          if (!isNaN(verifId) && verifId > 0 && !scadaYtByVerifIdMap.has(verifId)) {
+            scadaYtByVerifIdMap.set(verifId, { yt, device: dev, facility: fac, bay });
+          }
         });
         (dev.dd_list || dev.dd_points || []).forEach(dd => {
           if (typeof dd.id === 'number') scadaPointLookupMap.set(dd.id, { facility: fac, bay, device: dev, point: dd, category: 'dd' });
@@ -1314,7 +1435,8 @@ export function getAssociatedPointIdsFromComponents(
   components: any[] = [],
   extraScreens: any[] = []
 ): { yc_ids: number[]; yx_ids: number[]; dd_ids: number[] } {
-  if (cachedAssociatedResult && components === lastComponentsRef) {
+  const hasExtraScreens = Array.isArray(extraScreens) && extraScreens.length > 0;
+  if (!hasExtraScreens && cachedAssociatedResult && components === lastComponentsRef) {
     return cachedAssociatedResult;
   }
 
@@ -1323,7 +1445,7 @@ export function getAssociatedPointIdsFromComponents(
   const ddSet = new Set<number>();
 
   const allComps: any[] = [...(components || [])];
-  if (Array.isArray(extraScreens) && extraScreens.length > 0) {
+  if (hasExtraScreens) {
     for (let s = 0; s < extraScreens.length; s++) {
       const scr = extraScreens[s];
       if (Array.isArray(scr?.components)) {
@@ -1395,10 +1517,12 @@ export function getAssociatedPointIdsFromComponents(
     }
   };
 
-  const totalLen = allComps.length;
-  for (let i = 0; i < totalLen; i++) {
+  const visitedComps = new WeakSet<object>();
+  for (let i = 0; i < allComps.length; i++) {
     const comp = allComps[i];
-    if (!comp) continue;
+    if (!comp || typeof comp !== 'object' || visitedComps.has(comp)) continue;
+    visitedComps.add(comp);
+    const compTypeStr = typeof comp.type === 'string' ? comp.type : String(comp.type || '');
     const data = comp.data || {};
     const mapping = data.mapping || {};
     const bindings = data.bindings || {};
@@ -1419,7 +1543,7 @@ export function getAssociatedPointIdsFromComponents(
 
     // B. Direct mapping.pointId
     if (mapping.pointId !== undefined && mapping.pointId !== null && mapping.pointId !== '') {
-      const cat = mapping.pointCategory || (comp.type.startsWith('elec-') && comp.type !== 'elec-multimeter' ? 'teleSignal' : 'telemetry');
+      const cat = mapping.pointCategory || (compTypeStr.startsWith('elec-') && compTypeStr !== 'elec-multimeter' ? 'teleSignal' : 'telemetry');
       addPointByClassification(mapping.pointId, cat);
     }
 
@@ -1536,16 +1660,34 @@ export function getAssociatedPointIdsFromComponents(
         }
       }
     }
+
+    // F. Composite children (only scan children when parent itself has no explicit point binding)
+    const parentHasDirectBinding = Boolean(
+      mapping.pointId || mapping.yk_id || mapping.ykPointId || mapping.yx_id || mapping.yc_id ||
+      mapping.dd_id || mapping.stateKey || mapping.valueKey || bindings.state || bindings.value ||
+      action?.pointId || action?.yk_id
+    );
+    if (!parentHasDirectBinding && Array.isArray(comp.children) && comp.children.length > 0) {
+      for (let ch = 0; ch < comp.children.length; ch++) {
+        const child = comp.children[ch];
+        if (child && typeof child === 'object' && !visitedComps.has(child)) {
+          allComps.push(child);
+        }
+      }
+    }
   }
 
-  cachedAssociatedResult = {
+  const result = {
     yc_ids: Array.from(ycSet),
     yx_ids: Array.from(yxSet),
     dd_ids: Array.from(ddSet)
   };
-  lastComponentsRef = components;
+  if (!hasExtraScreens) {
+    cachedAssociatedResult = result;
+    lastComponentsRef = components;
+  }
 
-  return cachedAssociatedResult;
+  return result;
 }
 
 /**
@@ -1637,83 +1779,75 @@ export function isComponentBoundToControlOrRegulation(comp: ScreenComponent | nu
     };
   }
 
-  // 4. Device and verification point association
+  // 4. Device and verification point association (O(1) 哈希索引查表，彻底消灭渲染期全厂站遍历卡死)
   const yxPointId = Number(mapping.yx_id || (mapping.pointCategory === 'teleSignal' || mapping.pointCategory === 'yx' ? mapping.pointId : null));
   const ycPointId = Number(mapping.yc_id || (mapping.pointCategory === 'telemetry' || mapping.pointCategory === 'yc' ? mapping.pointId : null));
   const deviceId = mapping.deviceId || action?.deviceId || comp.customProps?.deviceId;
 
   if (yxPointId || ycPointId || deviceId) {
-    const facs = scadaFacilities.value || [];
-    for (let f = 0; f < facs.length; f++) {
-      const fac = facs[f];
-      for (let b = 0; b < (fac.bays || []).length; b++) {
-        const bay = fac.bays[b];
-        const devs = bay.devices || bay.cb_devices || [];
-        for (let d = 0; d < devs.length; d++) {
-          const dev = devs[d];
-          const isTargetDev = deviceId && String(dev.dev_id || dev.id) === String(deviceId);
+    if (scadaPointLookupMap.size === 0 && (scadaFacilities.value?.length || 0) > 0) {
+      rebuildScadaPointLookupMap();
+    }
 
-          // YK search
-          const ykList = dev.yk_list || dev.yk_points || [];
-          if (ykList.length > 0) {
-            if (yxPointId) {
-              const matchedYk = ykList.find((yk: any) => Number(yk.targetVerificationPointId) === yxPointId);
-              if (matchedYk) {
-                return {
-                  isBound: true,
-                  type: 'yk',
-                  pointId: matchedYk.id,
-                  targetVerificationPointId: yxPointId,
-                  device: dev,
-                  facility: fac,
-                  bay
-                };
-              }
-            }
-            if (isTargetDev && ['elec-breaker', 'elec-disconnector', 'elec-handcart'].includes(comp.type)) {
-              const yk = ykList[0];
-              return {
-                isBound: true,
-                type: 'yk',
-                pointId: yk.id,
-                targetVerificationPointId: yk.targetVerificationPointId || yxPointId || undefined,
-                device: dev,
-                facility: fac,
-                bay
-              };
-            }
-          }
+    if (yxPointId && !isNaN(yxPointId)) {
+      const ykHit = scadaYkByVerifIdMap.get(yxPointId);
+      if (ykHit) {
+        return {
+          isBound: true,
+          type: 'yk',
+          pointId: ykHit.yk.id,
+          targetVerificationPointId: yxPointId,
+          device: ykHit.device,
+          facility: ykHit.facility,
+          bay: ykHit.bay
+        };
+      }
+    }
 
-          // YT search
-          const ytList = dev.yt_list || dev.yt_points || [];
-          if (ytList.length > 0) {
-            if (ycPointId) {
-              const matchedYt = ytList.find((yt: any) => Number(yt.targetVerificationPointId) === ycPointId);
-              if (matchedYt) {
-                return {
-                  isBound: true,
-                  type: 'yt',
-                  pointId: matchedYt.id,
-                  targetVerificationPointId: ycPointId,
-                  device: dev,
-                  facility: fac,
-                  bay
-                };
-              }
-            }
-            if (isTargetDev && ['elec-transformer', 'elec-transformer-3w', 'elec-transformer-tap'].includes(comp.type)) {
-              const yt = ytList[0];
-              return {
-                isBound: true,
-                type: 'yt',
-                pointId: yt.id,
-                targetVerificationPointId: yt.targetVerificationPointId || ycPointId || undefined,
-                device: dev,
-                facility: fac,
-                bay
-              };
-            }
-          }
+    if (ycPointId && !isNaN(ycPointId)) {
+      const ytHit = scadaYtByVerifIdMap.get(ycPointId);
+      if (ytHit) {
+        return {
+          isBound: true,
+          type: 'yt',
+          pointId: ytHit.yt.id,
+          targetVerificationPointId: ycPointId,
+          device: ytHit.device,
+          facility: ytHit.facility,
+          bay: ytHit.bay
+        };
+      }
+    }
+
+    if (deviceId) {
+      const devHit = scadaDeviceLookupMap.get(String(deviceId));
+      if (devHit) {
+        const ykList = devHit.device.yk_list || devHit.device.yk_points || [];
+        if (ykList.length > 0 && ['elec-breaker', 'elec-disconnector', 'elec-handcart'].includes(comp.type)) {
+          const yk = ykList[0];
+          return {
+            isBound: true,
+            type: 'yk',
+            pointId: yk.id,
+            targetVerificationPointId: yk.targetVerificationPointId || yxPointId || undefined,
+            device: devHit.device,
+            facility: devHit.facility,
+            bay: devHit.bay
+          };
+        }
+
+        const ytList = devHit.device.yt_list || devHit.device.yt_points || [];
+        if (ytList.length > 0 && ['elec-transformer', 'elec-transformer-3w', 'elec-transformer-tap'].includes(comp.type)) {
+          const yt = ytList[0];
+          return {
+            isBound: true,
+            type: 'yt',
+            pointId: yt.id,
+            targetVerificationPointId: yt.targetVerificationPointId || ycPointId || undefined,
+            device: devHit.device,
+            facility: devHit.facility,
+            bay: devHit.bay
+          };
         }
       }
     }
@@ -1922,7 +2056,7 @@ export function convertFacilitiesToDatasets(facilities: ScadaFacilityNode[] = sc
   });
 
   return [
-    {
+    markRaw({
       id: 'ds-scada-main',
       name: 'SCADA 实时测控数据库',
       description: 'SCADA 厂站/间隔/装置/四遥测控全量数据表',
@@ -1931,7 +2065,7 @@ export function convertFacilitiesToDatasets(facilities: ScadaFacilityNode[] = sc
       devices,
       data: flatData,
       fields: []
-    }
+    })
   ];
 }
 
@@ -2349,11 +2483,17 @@ export async function fetchScadaWarnConfig(): Promise<{ success: boolean; data?:
   const url = baseUrl ? `${baseUrl}/api/scada/warn/config` : '/api/scada/warn/config';
 
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      try { controller.abort(); } catch {}
+    }, 5000);
     const res = await fetch(url, {
       method: 'GET',
       headers: { 'Accept': 'application/json', 'Cache-Control': 'no-cache' },
-      cache: 'no-store'
+      cache: 'no-store',
+      signal: controller.signal
     });
+    clearTimeout(timeoutId);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = await res.json();
     if (json && json.code === 200 && json.data) {
@@ -2363,7 +2503,7 @@ export async function fetchScadaWarnConfig(): Promise<{ success: boolean; data?:
     }
     return { success: false, error: json?.msg || '获取告警字典异常' };
   } catch (err: any) {
-    return { success: false, error: err?.message || '网络连接异常' };
+    return { success: false, error: err?.name === 'AbortError' ? '获取告警字典超时' : (err?.message || '网络连接异常') };
   }
 }
 
@@ -2387,11 +2527,17 @@ export async function fetchScadaWarnRealtime(params?: { limit?: number; after_se
     : `/api/scada/warn/realtime?${queryStr}`;
 
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      try { controller.abort(); } catch {}
+    }, 5000);
     const res = await fetch(url, {
       method: 'GET',
       headers: { 'Accept': 'application/json', 'Cache-Control': 'no-cache' },
-      cache: 'no-store'
+      cache: 'no-store',
+      signal: controller.signal
     });
+    clearTimeout(timeoutId);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = await res.json();
     if (json && json.code === 200) {
@@ -2399,7 +2545,7 @@ export async function fetchScadaWarnRealtime(params?: { limit?: number; after_se
     }
     return { success: false, error: json?.msg || '获取实时告警异常' };
   } catch (err: any) {
-    return { success: false, error: err?.message || '网络连接异常' };
+    return { success: false, error: err?.name === 'AbortError' ? '获取实时告警超时' : (err?.message || '网络连接异常') };
   }
 }
 
@@ -3112,5 +3258,56 @@ export async function alterScadaPointNames(
       success: false,
       error: msg
     };
+  }
+}
+
+/**
+ * 获取 SCADA 真实用户列表: GET /api/scada/users
+ */
+export async function fetchScadaUsers(apiUrl?: string): Promise<{
+  success: boolean;
+  data?: ScadaUserItem[];
+  error?: string;
+}> {
+  const baseUrl = (apiUrl || getScadaApiBaseUrl()).replace(/\/+$/, '');
+  const url = baseUrl ? `${baseUrl}/api/scada/users` : '/api/scada/users';
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => {
+    try { controller.abort(); } catch {}
+  }, 5000);
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'Accept': 'application/json',
+        'Cache-Control': 'no-cache'
+      },
+      cache: 'no-store',
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    if (!res.ok) {
+      throw new Error(`HTTP Error: ${res.status} ${res.statusText}`);
+    }
+
+    const resJson: any = await res.json();
+    if (resJson && resJson.code === 200 && Array.isArray(resJson.data)) {
+      const list: ScadaUserItem[] = resJson.data.map((u: any) => ({
+        user_id: Number(u.user_id) || 0,
+        user_name: String(u.user_name ?? '').trim(),
+        user_alias: String(u.user_alias ?? '').trim(),
+        user_privilege: String(u.user_privilege ?? '').trim()
+      }));
+      return { success: true, data: list };
+    }
+
+    throw new Error(resJson?.msg || '用户列表接口返回格式异常');
+  } catch (err: any) {
+    clearTimeout(timeoutId);
+    const msg = err?.name === 'AbortError' ? '获取用户列表超时' : (err?.message || '无法连接用户接口');
+    return { success: false, error: msg };
   }
 }

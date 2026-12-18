@@ -17,9 +17,14 @@ import {
   rawYcQuality,
   rawYxQuality,
   rawDdQuality,
+  cachedRealtimeYc,
+  cachedRealtimeYx,
+  cachedRealtimeDd,
+  scadaConfigVersion,
   getPointReactiveRef,
   getPointQualityReactiveRef,
   isBadCommQuality,
+  isPointFlashing,
   findScadaPointDef
 } from '../../utils/scadaClient';
 import { formatTruncatedNumber } from '../../utils/scadaResolver';
@@ -52,6 +57,7 @@ const tableStyle = computed(() => {
   const trimZeros = s.trimZeros !== undefined ? Boolean(s.trimZeros) : (cp.trimZeros !== undefined ? Boolean(cp.trimZeros) : true);
   const rawTileGap = Number(cp.tileGap ?? cp.tilePadding ?? 0);
   const tileGap = Number.isFinite(rawTileGap) ? Math.max(0, Math.min(32, Math.round(rawTileGap))) : 0;
+  const hasRowGap = cp.rowGap !== undefined && cp.rowGap !== null && Number.isFinite(Number(cp.rowGap));
   return {
     bgColor: s.fill && s.fill !== 'transparent' ? s.fill : '#000000',
     borderColor: s.stroke && s.stroke !== 'transparent' ? s.stroke : '#000000',
@@ -60,6 +66,7 @@ const tableStyle = computed(() => {
     decimals: Math.max(0, Math.min(6, decimalsRaw)),
     trimZeros,
     tileGap,
+    hasRowGap,
     yxOnText: cp.yxOnText || '合',
     yxOffText: cp.yxOffText || '分',
     yxOnColor: cp.yxOnColor || '#dc2626',
@@ -76,7 +83,7 @@ const rowCount = computed(() => {
 
 const colCount = computed(() => {
   const n = Number(props.component.customProps?.cols);
-  return Number.isFinite(n) ? Math.max(1, Math.min(10, Math.round(n))) : 3;
+  return Number.isFinite(n) ? Math.max(1, Math.min(30, Math.round(n))) : 3;
 });
 
 const showHeader = computed(() => {
@@ -119,6 +126,7 @@ interface ResolvedCell {
   isPlaceholder?: boolean;
   isTile?: boolean;
   isLit?: boolean;
+  isFlashing?: boolean;
   pointAttrs: {
     pointId: number;
     category: 'yc' | 'yx' | 'dd';
@@ -145,6 +153,9 @@ const getCellPointAttrs = (cell: TableCellConfig): ResolvedCell['pointAttrs'] =>
 };
 
 const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
+  const _cfgVer = scadaConfigVersion.value;
+  void _cfgVer;
+
   const pointAttrs = getCellPointAttrs(cell);
 
   // 遥信光子牌矩阵模式
@@ -164,6 +175,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
           isPlaceholder: !props.previewMode && !(cell.displayText && cell.displayText !== ''),
           isTile: true,
           isLit: false,
+          isFlashing: false,
           pointAttrs: null
         };
       }
@@ -177,9 +189,11 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
         ? cell.displayText
         : (cell.pointName || `测点${pid}`);
 
-      const val = rawYxValues.get(pid);
-      const q = rawYxQuality.get(pid);
-      const badQ = props.previewMode && isBadCommQuality(q);
+      const cachedYx = cachedRealtimeYx.get(pid);
+      const val = rawYxValues.has(pid) ? rawYxValues.get(pid) : cachedYx?.val;
+      const q = rawYxQuality.has(pid) ? rawYxQuality.get(pid)! : cachedYx?.status;
+      const badQ = props.previewMode && (isBadCommQuality(q) || isBadCommQuality(cachedYx?.q));
+      const isFlashing = props.previewMode && !badQ && isPointFlashing(pid);
 
       if (!props.previewMode) {
         const isOne = val !== undefined && val !== null && Number(val) === 1;
@@ -191,6 +205,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
           isMono: false,
           isTile: true,
           isLit: true,
+          isFlashing: false,
           pointAttrs
         };
       }
@@ -204,6 +219,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
           isMono: false,
           isTile: true,
           isLit: false,
+          isFlashing: false,
           pointAttrs
         };
       }
@@ -217,6 +233,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
           isMono: false,
           isTile: true,
           isLit: false,
+          isFlashing,
           pointAttrs
         };
       }
@@ -231,6 +248,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
           isMono: false,
           isTile: true,
           isLit: true,
+          isFlashing,
           pointAttrs
         };
       }
@@ -243,6 +261,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
         isMono: false,
         isTile: true,
         isLit: true,
+        isFlashing,
         pointAttrs
       };
     }
@@ -252,6 +271,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
       color: tableStyle.value.textColor,
       isMono: false,
       isTile: false,
+      isFlashing: false,
       pointAttrs: null
     };
   }
@@ -265,6 +285,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
         color: '#64748b',
         isMono: false,
         isPlaceholder: true,
+        isFlashing: false,
         pointAttrs: null
       };
     }
@@ -276,21 +297,21 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
     void _qualTick;
 
     let cat = cell.category;
-    if (!cat) {
-      const def = findScadaPointDef(pid);
-      if (def.category === 'yx' || def.category === 'dd' || def.category === 'yc') {
-        cat = def.category;
-      } else {
-        cat = 'yc';
-      }
+    const def = findScadaPointDef(pid);
+    if (def.category === 'yx' || def.category === 'dd' || def.category === 'yc') {
+      cat = def.category;
+    } else if (!cat) {
+      cat = 'yc';
     }
 
     if (cat === 'yx') {
-      const val = rawYxValues.get(pid);
-      const q = rawYxQuality.get(pid);
-      const badQ = props.previewMode && isBadCommQuality(q);
+      const cachedYx = cachedRealtimeYx.get(pid);
+      const val = rawYxValues.has(pid) ? rawYxValues.get(pid) : cachedYx?.val;
+      const q = rawYxQuality.has(pid) ? rawYxQuality.get(pid)! : cachedYx?.status;
+      const badQ = props.previewMode && (isBadCommQuality(q) || isBadCommQuality(cachedYx?.q));
+      const isFlashing = props.previewMode && !badQ && isPointFlashing(pid);
       if (val === undefined || val === null) {
-        return { text: '--', color: '#64748b', isMono: true, pointAttrs };
+        return { text: '--', color: badQ ? '#94a3b8' : '#64748b', isMono: true, isFlashing, pointAttrs };
       }
       const numVal = Number(val);
       if (numVal === 1) {
@@ -298,6 +319,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
           text: tableStyle.value.yxOnText,
           color: badQ ? '#94a3b8' : '#f87171',
           isMono: false,
+          isFlashing,
           pointAttrs
         };
       }
@@ -305,26 +327,34 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
         text: tableStyle.value.yxOffText,
         color: badQ ? '#94a3b8' : '#34d399',
         isMono: false,
+        isFlashing,
         pointAttrs
       };
     }
 
+    const cachedYc = cachedRealtimeYc.get(pid);
+    const cachedDd = cachedRealtimeDd.get(pid);
     const val = cat === 'dd'
-      ? rawDdValues.get(pid)
-      : (rawYcValues.get(pid) ?? rawDdValues.get(pid));
+      ? (rawDdValues.has(pid) ? rawDdValues.get(pid) : cachedDd?.val)
+      : (rawYcValues.has(pid)
+          ? rawYcValues.get(pid)
+          : (rawDdValues.has(pid) ? rawDdValues.get(pid) : (cachedYc?.val ?? cachedDd?.val)));
     const q = cat === 'dd'
-      ? rawDdQuality.get(pid)
-      : (rawYcQuality.get(pid) ?? rawDdQuality.get(pid));
+      ? (rawDdQuality.has(pid) ? rawDdQuality.get(pid)! : cachedDd?.status)
+      : (rawYcQuality.has(pid)
+          ? rawYcQuality.get(pid)!
+          : (rawDdQuality.has(pid) ? rawDdQuality.get(pid)! : (cachedYc?.status ?? cachedDd?.status)));
     const badQ = props.previewMode && isBadCommQuality(q);
 
     if (val === undefined || val === null || isNaN(Number(val))) {
-      return { text: '--', color: '#64748b', isMono: true, pointAttrs };
+      return { text: '--', color: badQ ? '#94a3b8' : '#64748b', isMono: true, isFlashing: false, pointAttrs };
     }
 
     return {
       text: formatTruncatedNumber(Number(val), tableStyle.value.decimals, tableStyle.value.trimZeros),
       color: badQ ? '#94a3b8' : '#00f2ff',
       isMono: true,
+      isFlashing: false,
       pointAttrs
     };
   }
@@ -333,6 +363,7 @@ const resolveCellDisplay = (cell: TableCellConfig): ResolvedCell => {
     text: cell.text ?? '',
     color: tableStyle.value.textColor,
     isMono: false,
+    isFlashing: false,
     pointAttrs: null
   };
 };
@@ -407,7 +438,8 @@ const displayGrid = computed<ResolvedCell[][]>(() => {
           class="w-full h-full min-w-0 min-h-0 px-1.5 flex items-center justify-center text-center rounded-[3px] border overflow-hidden font-medium"
           :class="{
             'italic text-[0.85em]': cellDisp.isPlaceholder,
-            'pointer-events-auto': Boolean(cellDisp.pointAttrs)
+            'pointer-events-auto': Boolean(cellDisp.pointAttrs),
+            'scada-yx-flashing': Boolean(cellDisp.isFlashing)
           }"
           :data-table-point-id="cellDisp.pointAttrs?.pointId"
           :data-table-point-category="cellDisp.pointAttrs?.category"
@@ -450,11 +482,13 @@ const displayGrid = computed<ResolvedCell[][]>(() => {
           <th
             v-for="(h, cIdx) in headers"
             :key="cIdx"
-            class="px-2 py-1 font-bold text-center truncate"
+            class="font-bold text-center truncate"
+            :class="[previewMode ? 'px-1' : 'px-2', tableStyle.hasRowGap ? 'py-0' : 'py-1']"
             :style="{
               borderBottom: `1px solid ${tableStyle.borderColor}`,
               borderRight: cIdx < colCount - 1 ? `1px solid ${tableStyle.borderColor}` : 'none',
-              color: tableStyle.textColor
+              color: tableStyle.textColor,
+              lineHeight: tableStyle.hasRowGap ? 1.2 : undefined
             }"
           >
             {{ h }}
@@ -469,8 +503,12 @@ const displayGrid = computed<ResolvedCell[][]>(() => {
           <td
             v-for="(cellDisp, cIdx) in row"
             :key="cIdx"
-            class="px-2 py-0.5 truncate text-center align-middle"
+            class="truncate text-center align-middle"
             :class="{
+              'py-0': tableStyle.hasRowGap,
+              'py-0.5': !tableStyle.hasRowGap,
+              'px-1': previewMode,
+              'px-2': !previewMode,
               'font-mono font-bold': cellDisp.isMono,
               'italic text-[0.85em]': cellDisp.isPlaceholder,
               'pointer-events-auto': Boolean(cellDisp.pointAttrs)
@@ -482,10 +520,11 @@ const displayGrid = computed<ResolvedCell[][]>(() => {
               borderBottom: rIdx < rowCount - 1 ? `1px solid ${tableStyle.borderColor}` : 'none',
               borderRight: cIdx < colCount - 1 ? `1px solid ${tableStyle.borderColor}` : 'none',
               color: cellDisp.color,
+              lineHeight: tableStyle.hasRowGap ? 1.2 : undefined,
               fontVariantNumeric: cellDisp.isMono ? 'tabular-nums' : undefined
             }"
           >
-            {{ cellDisp.text }}
+            <span :class="{ 'scada-yx-flashing': Boolean(cellDisp.isFlashing) }">{{ cellDisp.text }}</span>
           </td>
         </tr>
       </tbody>

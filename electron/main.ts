@@ -3,7 +3,9 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import net from 'net';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
+import http from 'http';
+import https from 'https';
 import { crashMonitor } from './crash-monitor';
 
 // ==============================================================================
@@ -152,7 +154,7 @@ if (totalHostMemMb <= 2500) {
   v8MaxOldSpaceMb = 2048;
 }
 
-app.commandLine.appendSwitch('js-flags', `--max-old-space-size=${v8MaxOldSpaceMb} --expose-gc --optimize-for-size --max-semi-space-size=64`);
+app.commandLine.appendSwitch('js-flags', `--max-old-space-size=${v8MaxOldSpaceMb} --max-semi-space-size=64`);
 // 核心冷启动优化与防磁盘卡死：在 SCADA 工业模式下彻底禁用 HTTP 磁盘缓存与 GPU 着色器缓存
 // SCADA 数据全部为实时接口流，彻底杜绝 Chromium 将数十万次增量告警轮询写入机械磁盘导致第二天启动扫描索引严重卡死
 app.commandLine.appendSwitch('disable-http-cache');
@@ -165,15 +167,6 @@ if (process.platform === 'linux') {
   try {
     exec('sysctl -w vm.panic_on_oom=0 kernel.panic=0 kernel.panic_on_oops=0 kernel.hung_task_panic=0 kernel.softlockup_panic=0 2>/dev/null || true');
   } catch {}
-}
-
-// 定期在空闲时段触发 V8 垃圾回收以释放无用内存
-if (typeof setInterval !== 'undefined') {
-  setInterval(() => {
-    if (typeof global !== 'undefined' && (global as any).gc) {
-      try { (global as any).gc(); } catch {}
-    }
-  }, 30000);
 }
 
 let mainWindow: BrowserWindow | null = null;
@@ -354,6 +347,95 @@ let daemonBarWindow: BrowserWindow | null = null;
 let startMenuWindow: BrowserWindow | null = null;
 let userMenuWindow: BrowserWindow | null = null;
 let isGlobalScadaFullscreen = false;
+let currentLoggedInUser: any = null;
+let cachedScadaUsers: any[] = [];
+let startupUsersFetchPromise: Promise<any[]> | null = null;
+
+function broadcastScadaUsers(users: any[]) {
+  if (daemonBarWindow && !daemonBarWindow.isDestroyed()) {
+    daemonBarWindow.webContents.send('scada:users-updated', users);
+  }
+  if (startMenuWindow && !startMenuWindow.isDestroyed()) {
+    startMenuWindow.webContents.send('scada:users-updated', users);
+  }
+  if (userMenuWindow && !userMenuWindow.isDestroyed()) {
+    userMenuWindow.webContents.send('scada:users-updated', users);
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('scada:users-updated', users);
+  }
+  moduleWindows.forEach((win) => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('scada:users-updated', users);
+    }
+  });
+}
+
+function getStartupScadaBaseUrl(): string {
+  try {
+    const execDir = app.isPackaged ? path.dirname(process.execPath) : process.cwd();
+    const baseCfgPath = path.resolve(execDir, 'cfg', 'base.json');
+    if (fs.existsSync(baseCfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(baseCfgPath, 'utf-8'));
+      const custom = String(parsed?.SCADA_API_URL || parsed?.scadaApiUrl || '').trim();
+      if (custom) return custom.replace(/\/+$/, '');
+    }
+  } catch {}
+  return 'http://127.0.0.1:36581';
+}
+
+function fetchScadaUsersOnceOnStartup(): Promise<any[]> {
+  const baseUrl = getStartupScadaBaseUrl();
+  const targetUrl = `${baseUrl}/api/scada/users`;
+
+  return new Promise((resolve) => {
+    try {
+      const client = targetUrl.startsWith('https://') ? https : http;
+      const req = client.get(targetUrl, { timeout: 4000 }, (res) => {
+        if (!res || res.statusCode !== 200) {
+          res?.resume();
+          resolve(cachedScadaUsers);
+          return;
+        }
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const json = JSON.parse(raw);
+            if (json && json.code === 200 && Array.isArray(json.data)) {
+              cachedScadaUsers = json.data.map((u: any) => ({
+                user_id: Number(u.user_id) || 0,
+                user_name: String(u.user_name ?? '').trim(),
+                user_alias: String(u.user_alias ?? '').trim(),
+                user_privilege: String(u.user_privilege ?? '').trim()
+              }));
+              broadcastScadaUsers(cachedScadaUsers);
+              console.log(`[SCADA Auth] 启动获取用户列表成功，共 ${cachedScadaUsers.length} 条`);
+            }
+          } catch (err: any) {
+            console.warn('[SCADA Auth] 解析启动用户列表失败:', err?.message);
+          }
+          resolve(cachedScadaUsers);
+        });
+      });
+
+      req.on('timeout', () => {
+        try { req.destroy(); } catch {}
+        resolve(cachedScadaUsers);
+      });
+
+      req.on('error', (err: any) => {
+        console.warn('[SCADA Auth] 启动请求用户列表未就绪:', err?.message);
+        resolve(cachedScadaUsers);
+      });
+    } catch {
+      resolve(cachedScadaUsers);
+    }
+  });
+}
 
 // 锁定点对点物理 1:1 像素直出，防止 Chromium 偶发缩放导致双线性插值全屏模糊与毛刺
 function lockCrispDisplay(win: BrowserWindow) {
@@ -451,6 +533,12 @@ function createDaemonBarWindow(): BrowserWindow {
     exitAllScadaProcesses();
   });
 
+  daemonBarWindow.webContents.on('did-finish-load', () => {
+    if (currentLoggedInUser && currentLoggedInUser.username) {
+      daemonBarWindow?.webContents.send('scada:user-updated', currentLoggedInUser);
+    }
+  });
+
   loadAppUrl(daemonBarWindow, { mode: 'daemon-bar' });
   return daemonBarWindow;
 }
@@ -466,7 +554,7 @@ function createStartMenuWindow(): BrowserWindow {
   const primaryDisplay = screen.getPrimaryDisplay();
   const { height: screenHeight } = primaryDisplay.bounds;
   const menuWidth = 240;
-  const menuHeight = 350;
+  const menuHeight = 470;
   const barHeight = 44;
 
   startMenuWindow = new BrowserWindow({
@@ -505,11 +593,17 @@ function createStartMenuWindow(): BrowserWindow {
     }, 120);
   });
 
+  startMenuWindow.webContents.on('did-finish-load', () => {
+    if (currentLoggedInUser && currentLoggedInUser.username) {
+      startMenuWindow?.webContents.send('scada:user-updated', currentLoggedInUser);
+    }
+  });
+
   loadAppUrl(startMenuWindow, { mode: 'start-menu' });
   return startMenuWindow;
 }
 
-// 创建向上弹出的用户菜单独立无边框窗口 (最上层显示，右对齐用户头像正上方)
+// 创建向上弹出的用户菜单独立无边框窗口 (最上层显示，居中对齐底栏“未登录/用户名”按钮正上方)
 function createUserMenuWindow(): BrowserWindow {
   if (userMenuWindow && !userMenuWindow.isDestroyed()) {
     return userMenuWindow;
@@ -518,14 +612,14 @@ function createUserMenuWindow(): BrowserWindow {
   const { screen } = require('electron');
   const primaryDisplay = screen.getPrimaryDisplay();
   const { width: screenWidth, height: screenHeight } = primaryDisplay.bounds;
-  const menuWidth = 190;
-  const menuHeight = 150;
+  const menuWidth = 210;
+  const menuHeight = (currentLoggedInUser && currentLoggedInUser.username) ? 136 : 92;
   const barHeight = 44;
 
   userMenuWindow = new BrowserWindow({
     width: menuWidth,
     height: menuHeight,
-    x: Math.max(10, screenWidth - menuWidth - 70),
+    x: Math.max(10, screenWidth - menuWidth - 340),
     y: screenHeight - barHeight - menuHeight - 4,
     resizable: false,
     movable: false,
@@ -549,9 +643,19 @@ function createUserMenuWindow(): BrowserWindow {
   Menu.setApplicationMenu(null);
   userMenuWindow.setAlwaysOnTop(true, 'screen-saver');
 
-  // 失去焦点时自动收起用户菜单
+  // 失去焦点时延迟收起菜单，避免 Linux X11 点击瞬间焦点切换导致吞掉首次点击
   userMenuWindow.on('blur', () => {
-    userMenuWindow?.hide();
+    setTimeout(() => {
+      if (userMenuWindow && !userMenuWindow.isDestroyed() && !userMenuWindow.isFocused()) {
+        userMenuWindow.hide();
+      }
+    }, 120);
+  });
+
+  userMenuWindow.webContents.on('did-finish-load', () => {
+    if (currentLoggedInUser && currentLoggedInUser.username) {
+      userMenuWindow?.webContents.send('scada:user-updated', currentLoggedInUser);
+    }
   });
 
   loadAppUrl(userMenuWindow, { mode: 'user-menu' });
@@ -562,7 +666,9 @@ let isAppQuitting = false;
 
 // 退出总管进程：推掉所有子进程并彻底退出系统
 function exitAllScadaProcesses() {
+  if (isAppQuitting) return;
   isAppQuitting = true;
+  crashMonitor.markCleanExit();
   if (startMenuWindow && !startMenuWindow.isDestroyed()) {
     startMenuWindow.destroy();
     startMenuWindow = null;
@@ -743,6 +849,9 @@ function openModuleWindow(moduleId: string, silentBackground = false, focusOnSho
       if (isGlobalScadaFullscreen) {
         win.webContents.send('scada:fullscreen-state', true);
       }
+      if (currentLoggedInUser && currentLoggedInUser.username) {
+        win.webContents.send('scada:user-updated', currentLoggedInUser);
+      }
       initialShowTimer = setTimeout(showWin, 80);
     });
 
@@ -840,8 +949,9 @@ function setupIpcHandlers() {
       const primaryDisplay = screen.getPrimaryDisplay();
       const { height: screenHeight } = primaryDisplay.bounds;
       const menuWidth = 240;
-      const menuHeight = 420;
+      const menuHeight = 470;
       const barHeight = 44;
+      startMenuWindow.webContents.send('scada:user-updated', currentLoggedInUser || null);
       startMenuWindow.setBounds({
         x: 8,
         y: screenHeight - barHeight - menuHeight - 4,
@@ -864,8 +974,8 @@ function setupIpcHandlers() {
     return { success: true };
   });
 
-  // 向上弹出/隐藏用户菜单窗口 (保证最上层显示，不被44px底栏截断)
-  ipcMain.handle('scada:toggle-user-menu', () => {
+  // 向上弹出/隐藏用户菜单窗口 (保证最上层显示，正对底栏“未登录/用户名”按钮上方居中展示)
+  ipcMain.handle('scada:toggle-user-menu', (_event, anchor?: { anchorCenterX?: number; anchorLeft?: number; anchorRight?: number }) => {
     if (!userMenuWindow || userMenuWindow.isDestroyed()) {
       createUserMenuWindow();
     }
@@ -874,13 +984,27 @@ function setupIpcHandlers() {
     } else {
       const { screen } = require('electron');
       const primaryDisplay = screen.getPrimaryDisplay();
-      const { width: screenWidth, height: screenHeight } = primaryDisplay.bounds;
-      const menuWidth = 190;
-      const menuHeight = 150;
-      const barHeight = 44;
+      const { width: screenWidth, height: screenHeight, x: displayX } = primaryDisplay.bounds;
+      const barBounds = (daemonBarWindow && !daemonBarWindow.isDestroyed())
+        ? daemonBarWindow.getBounds()
+        : { x: displayX, y: screenHeight - 44, width: screenWidth, height: 44 };
+      const menuWidth = 210;
+      const isUserLogged = Boolean(currentLoggedInUser && currentLoggedInUser.username);
+      const menuHeight = isUserLogged ? 136 : 92;
+      let targetX = Math.max(10, barBounds.x + barBounds.width - menuWidth - 340);
+      if (anchor && typeof anchor.anchorCenterX === 'number' && Number.isFinite(anchor.anchorCenterX)) {
+        const centerOnScreen = barBounds.x + anchor.anchorCenterX;
+        targetX = Math.round(centerOnScreen - menuWidth / 2);
+      }
+      const minX = barBounds.x + 10;
+      const maxX = barBounds.x + barBounds.width - menuWidth - 10;
+      targetX = Math.max(minX, Math.min(maxX, targetX));
+      const targetY = barBounds.y - menuHeight - 4;
+
+      userMenuWindow.webContents.send('scada:user-updated', currentLoggedInUser || null);
       userMenuWindow.setBounds({
-        x: Math.max(10, screenWidth - menuWidth - 70),
-        y: screenHeight - barHeight - menuHeight - 4,
+        x: targetX,
+        y: targetY,
         width: menuWidth,
         height: menuHeight
       });
@@ -933,9 +1057,45 @@ function setupIpcHandlers() {
     return { success: true };
   });
 
+  ipcMain.handle('scada:get-users', async () => {
+    if (startupUsersFetchPromise) {
+      try {
+        await startupUsersFetchPromise;
+      } catch {}
+    }
+    return {
+      success: cachedScadaUsers.length > 0,
+      users: cachedScadaUsers
+    };
+  });
+
+  ipcMain.handle('scada:set-users', (_event, users: any[]) => {
+    if (Array.isArray(users) && users.length > 0) {
+      cachedScadaUsers = users.map((u: any) => ({
+        user_id: Number(u.user_id) || 0,
+        user_name: String(u.user_name ?? '').trim(),
+        user_alias: String(u.user_alias ?? '').trim(),
+        user_privilege: String(u.user_privilege ?? '').trim()
+      }));
+      broadcastScadaUsers(cachedScadaUsers);
+    }
+    return { success: true, count: cachedScadaUsers.length };
+  });
+
+  ipcMain.handle('scada:get-current-user', () => {
+    return currentLoggedInUser && currentLoggedInUser.username ? currentLoggedInUser : null;
+  });
+
   ipcMain.handle('scada:user-logged-in', (_event, user: any) => {
+    currentLoggedInUser = (user && user.username) ? user : null;
     if (daemonBarWindow && !daemonBarWindow.isDestroyed()) {
       daemonBarWindow.webContents.send('scada:user-updated', user);
+    }
+    if (startMenuWindow && !startMenuWindow.isDestroyed()) {
+      startMenuWindow.webContents.send('scada:user-updated', user);
+    }
+    if (userMenuWindow && !userMenuWindow.isDestroyed()) {
+      userMenuWindow.webContents.send('scada:user-updated', user);
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('scada:user-updated', user);
@@ -952,10 +1112,21 @@ function setupIpcHandlers() {
     if (userMenuWindow && !userMenuWindow.isDestroyed()) {
       userMenuWindow.hide();
     }
+    if (startMenuWindow && !startMenuWindow.isDestroyed()) {
+      startMenuWindow.hide();
+    }
     if (action === 'open:login') {
       let targetWin = BrowserWindow.getFocusedWindow();
       if (!targetWin || targetWin === userMenuWindow || targetWin === startMenuWindow || targetWin === daemonBarWindow) {
         targetWin = moduleWindows.get('monitor-screen') || moduleWindows.get('graphic-editor') || mainWindow;
+        if (!targetWin || targetWin.isDestroyed()) {
+          for (const w of moduleWindows.values()) {
+            if (!w.isDestroyed() && w.isVisible()) {
+              targetWin = w;
+              break;
+            }
+          }
+        }
       }
       if (targetWin && !targetWin.isDestroyed()) {
         targetWin.webContents.send('scada:user-action', 'open:login');
@@ -968,8 +1139,15 @@ function setupIpcHandlers() {
       return { success: true };
     }
     if (action === 'logout') {
+      currentLoggedInUser = null;
       if (daemonBarWindow && !daemonBarWindow.isDestroyed()) {
         daemonBarWindow.webContents.send('scada:user-action', 'logout');
+      }
+      if (startMenuWindow && !startMenuWindow.isDestroyed()) {
+        startMenuWindow.webContents.send('scada:user-action', 'logout');
+      }
+      if (userMenuWindow && !userMenuWindow.isDestroyed()) {
+        userMenuWindow.webContents.send('scada:user-action', 'logout');
       }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('scada:user-action', 'logout');
@@ -1227,8 +1405,12 @@ function setupIpcHandlers() {
     const dir = getScreensDir();
     const loadedScreens: any[] = [];
     const validFiles: string[] = [];
+    const renamedHints: Record<string, string> = {};
+    const usedIds = new Set<string>();
     try {
-      const files = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.json') && !f.startsWith('.'));
+      const files = fs.readdirSync(dir)
+        .filter(f => f.toLowerCase().endsWith('.json') && !f.startsWith('.'))
+        .sort((a, b) => a.localeCompare(b, 'zh-CN'));
       for (const file of files) {
         try {
           const content = await fs.promises.readFile(path.join(dir, file), 'utf-8');
@@ -1236,9 +1418,18 @@ function setupIpcHandlers() {
           if (!isValidScreenJson(parsed, file)) {
             continue;
           }
-          const fallbackName = file.replace(/\.json$/i, '');
-          const screenName = (parsed.name || parsed.screen?.name || fallbackName).trim();
-          const screenId = parsed.id || parsed.screen?.id || `screen-${Date.now()}`;
+          const fileBaseName = file.replace(/\.json$/i, '').trim();
+          const internalName = String(parsed.name || parsed.screen?.name || '').trim();
+          // 一切以 graph 目录下的真实文件名为准
+          const screenName = fileBaseName || internalName;
+          if (internalName && screenName && internalName !== screenName) {
+            renamedHints[screenName] = internalName;
+          }
+          let screenId = String(parsed.id || parsed.screen?.id || `screen-${Date.now()}`).trim();
+          if (!screenId || usedIds.has(screenId)) {
+            screenId = `${screenId || 'screen'}__${fileBaseName}`;
+          }
+          usedIds.add(screenId);
           const screenConfig = parsed.screen || { id: screenId, name: screenName, width: 1920, height: 1080 };
           screenConfig.id = screenId;
           screenConfig.name = screenName;
@@ -1283,14 +1474,102 @@ function setupIpcHandlers() {
       } catch {}
     }
 
-    return { success: true, screens: loadedScreens, storageDir: dir, count: loadedScreens.length, files: validFiles };
+    // 同步校对 .graph_config.json 中的主索引画面名称
+    try {
+      const cfgPath = getGraphConfigFile();
+      if (fs.existsSync(cfgPath)) {
+        const idxCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+        const matched = loadedScreens.find(
+          (s: any) =>
+            (idxCfg.indexScreenId && s.id === idxCfg.indexScreenId) ||
+            (idxCfg.indexScreenName && renamedHints[s.name]?.toLowerCase() === String(idxCfg.indexScreenName).trim().toLowerCase())
+        );
+        if (matched && matched.name !== idxCfg.indexScreenName) {
+          fs.writeFileSync(cfgPath, JSON.stringify({
+            indexScreenName: matched.name,
+            indexScreenId: matched.id,
+            updatedAt: new Date().toISOString()
+          }, null, 2), 'utf-8');
+        }
+      }
+    } catch {}
+
+    return { success: true, screens: loadedScreens, storageDir: dir, count: loadedScreens.length, files: validFiles, renamedHints };
   });
+
+  const broadcastScreensUpdated = (senderId: number | undefined, info: { screenId?: string; screenName?: string }) => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id !== senderId) {
+      mainWindow.webContents.send('scada:screens-updated', info);
+    }
+    moduleWindows.forEach((w) => {
+      if (!w.isDestroyed() && w.webContents.id !== senderId) {
+        w.webContents.send('scada:screens-updated', info);
+      }
+    });
+  };
 
   ipcMain.handle('screens:save-all', async (_event, screens: any) => {
     return { success: true, count: Array.isArray(screens) ? screens.length : 0 };
   });
 
-  ipcMain.handle('screens:save-one', async (_event, payload: { screen?: any; screenJson?: string; oldName?: string }) => {
+  ipcMain.handle('screens:rename', async (event, payload: { oldName: string; newName: string; screenId?: string }) => {
+    try {
+      const dir = getScreensDir();
+      const rawOld = String(payload?.oldName || '').trim();
+      const rawNew = String(payload?.newName || '').trim();
+      if (!rawOld || !rawNew) {
+        return { success: false, error: '原名称与新名称不能为空' };
+      }
+      const oldFname = `${rawOld.replace(/[\\/:*?"<>|]/g, '_').trim()}.json`;
+      const newFname = `${rawNew.replace(/[\\/:*?"<>|]/g, '_').trim()}.json`;
+      const oldPath = path.join(dir, oldFname);
+      const newPath = path.join(dir, newFname);
+
+      if (!fs.existsSync(oldPath)) {
+        return { success: true, skipped: true, filename: newFname };
+      }
+
+      const isSameCaseInsensitive = path.resolve(oldPath).toLowerCase() === path.resolve(newPath).toLowerCase();
+      if (!isSameCaseInsensitive && fs.existsSync(newPath)) {
+        return { success: false, error: `目标画面文件「${newFname}」已存在` };
+      }
+
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(await fs.promises.readFile(oldPath, 'utf-8'));
+      } catch {
+        return { success: false, error: '原画面文件读取或解析失败' };
+      }
+
+      parsed.name = rawNew;
+      if (parsed.screen && typeof parsed.screen === 'object') {
+        parsed.screen.name = rawNew;
+      }
+      parsed.updatedAt = new Date().toISOString();
+
+      if (oldPath !== newPath) {
+        fs.renameSync(oldPath, newPath);
+      }
+      await fs.promises.writeFile(newPath, JSON.stringify(parsed, null, 2), 'utf-8');
+
+      broadcastScreensUpdated(event.sender?.id, {
+        screenId: payload?.screenId || parsed.id,
+        screenName: rawNew
+      });
+
+      return { success: true, filename: newFname, storageDir: dir };
+    } catch (err: any) {
+      console.error('[Electron Main] 重命名画面文件失败:', err);
+      return { success: false, error: err?.message || '重命名画面文件异常' };
+    }
+  });
+
+  ipcMain.handle('screens:notify-updated', async (event, info?: { screenId?: string; screenName?: string }) => {
+    broadcastScreensUpdated(event.sender?.id, info || {});
+    return { success: true };
+  });
+
+  ipcMain.handle('screens:save-one', async (event, payload: { screen?: any; screenJson?: string; oldName?: string }) => {
     try {
       const dir = getScreensDir();
       let s = payload?.screen;
@@ -1315,12 +1594,19 @@ function setupIpcHandlers() {
       const rawName = s.name || s.screen?.name || '未命名大屏';
       const safeName = rawName.replace(/[\\/:*?"<>|]/g, '_').trim();
       const newFname = `${safeName}.json`;
+      const newPath = path.join(dir, newFname);
 
       if (payload.oldName && payload.oldName.trim() !== rawName.trim()) {
         const oldFname = `${payload.oldName.replace(/[\\/:*?"<>|]/g, '_').trim()}.json`;
         const oldPath = path.join(dir, oldFname);
-        if (fs.existsSync(oldPath)) {
-          try { fs.unlinkSync(oldPath); } catch {}
+        if (fs.existsSync(oldPath) && oldPath !== newPath) {
+          try {
+            if (path.resolve(oldPath).toLowerCase() === path.resolve(newPath).toLowerCase()) {
+              fs.renameSync(oldPath, newPath);
+            } else {
+              fs.unlinkSync(oldPath);
+            }
+          } catch {}
         }
       }
 
@@ -1330,21 +1616,18 @@ function setupIpcHandlers() {
         description: s.description || '',
         version: s.screen?.version || '2.0.0',
         updatedAt: new Date().toISOString(),
-        screen: s.screen || { id: s.id, name: rawName.trim(), width: 1920, height: 1080 },
+        screen: {
+          ...(s.screen || { id: s.id, width: 1920, height: 1080 }),
+          id: s.id || s.screen?.id || `screen-${Date.now()}`,
+          name: rawName.trim()
+        },
         components: Array.isArray(s.components) ? s.components : []
       };
 
-      await fs.promises.writeFile(path.join(dir, newFname), JSON.stringify(data, null, 2), 'utf-8');
-      
-      // 核心 SCADA 跨模块同步：保存大屏后向所有子模块窗口广播画面更新通知
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('scada:screens-updated', { screenId: data.id, screenName: data.name });
-      }
-      moduleWindows.forEach((w) => {
-        if (!w.isDestroyed()) {
-          w.webContents.send('scada:screens-updated', { screenId: data.id, screenName: data.name });
-        }
-      });
+      await fs.promises.writeFile(newPath, JSON.stringify(data, null, 2), 'utf-8');
+
+      // 核心 SCADA 跨模块同步：保存大屏后向其他子模块窗口广播画面更新通知（跳过当前发起保存的窗口自身）
+      broadcastScreensUpdated(event.sender?.id, { screenId: data.id, screenName: data.name });
 
       return { success: true, filename: newFname, storageDir: dir };
     } catch (err: any) {
@@ -1353,12 +1636,16 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle('screens:delete-one', async (_event, name: string) => {
+  ipcMain.handle('screens:delete-one', async (event, name: string) => {
     const dir = getScreensDir();
     const fname = `${(name || '').replace(/[\\/:*?"<>|]/g, '_').trim()}.json`;
     const fpath = path.join(dir, fname);
     if (fs.existsSync(fpath)) {
-      try { fs.unlinkSync(fpath); return { success: true, filename: fname }; } catch {}
+      try {
+        fs.unlinkSync(fpath);
+        broadcastScreensUpdated(event.sender?.id, { screenName: name });
+        return { success: true, filename: fname };
+      } catch {}
     }
     return { success: false, filename: fname };
   });
@@ -1390,6 +1677,7 @@ function setupIpcHandlers() {
       try {
         fs.writeFileSync(baseFile, JSON.stringify({
           SAFE_DATA_START: "2025-05-06",
+          ICON_NAME: "",
           description: "GE-SCADA 现场基础运行配置文件 (支持工程师现场配置安全运行起始日期与站所基础参数)",
           station_name: "智能变电站"
         }, null, 2), 'utf-8');
@@ -2184,6 +2472,610 @@ function setupIpcHandlers() {
       return { success: false, error: e?.message };
     }
   });
+
+  // ---------------- 系统打印机检索与静默/指定打印 IPC (Electron 原生 CUPS / Win32 Spooler) ----------------
+  let isPrintJobInFlight = false;
+
+  ipcMain.handle('printer:list', async (event) => {
+    try {
+      const callerWin =
+        BrowserWindow.fromWebContents(event.sender) ||
+        mainWindow ||
+        BrowserWindow.getAllWindows().find((w) => !w.isDestroyed()) ||
+        null;
+      if (!callerWin || callerWin.isDestroyed()) {
+        return { success: false, printers: [], error: '未找到可用窗口上下文' };
+      }
+
+      const wc: any = callerWin.webContents;
+      const listPromise: Promise<any[]> =
+        typeof wc.getPrintersAsync === 'function'
+          ? wc.getPrintersAsync()
+          : Promise.resolve(typeof wc.getPrinters === 'function' ? wc.getPrinters() : []);
+
+      const rawPrinters: any[] = await Promise.race([
+        listPromise,
+        new Promise<any[]>((_, reject) => setTimeout(() => reject(new Error('检索打印机列表超时')), 5000))
+      ]);
+
+      const printers = (Array.isArray(rawPrinters) ? rawPrinters : [])
+        .map((p: any) => {
+          const opts = p?.options || {};
+          const cupsState = String(opts['printer-state'] ?? '');
+          const accepting = opts['printer-is-accepting-jobs'];
+          const statusNum = Number(p?.status ?? 0);
+
+          let online = true;
+          if (process.platform === 'linux') {
+            if (
+              cupsState === '5' ||
+              accepting === 'false' ||
+              accepting === false ||
+              statusNum === 5
+            ) {
+              online = false;
+            }
+          } else if (process.platform === 'win32') {
+            // Win32 PRINTER_STATUS flags: PAUSED(0x1) | ERROR(0x2) | OFFLINE(0x80) | NOT_AVAILABLE(0x1000)
+            if ((statusNum & (0x1 | 0x2 | 0x80 | 0x1000)) !== 0) {
+              online = false;
+            }
+          }
+
+          return {
+            name: String(p?.name || ''),
+            displayName: String(p?.displayName || p?.name || ''),
+            description: String(p?.description || ''),
+            isDefault: Boolean(p?.isDefault),
+            status: statusNum,
+            online
+          };
+        })
+        .filter((p) => p.name.length > 0)
+        .sort((a, b) => {
+          if (a.online !== b.online) return a.online ? -1 : 1;
+          if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+          return a.displayName.localeCompare(b.displayName, 'zh-CN');
+        });
+
+      return { success: true, printers };
+    } catch (e: any) {
+      return { success: false, printers: [], error: e?.message || '获取系统打印机列表失败' };
+    }
+  });
+
+  ipcMain.handle(
+    'printer:print',
+    async (
+      event,
+      payload?: {
+        deviceName?: string;
+        silent?: boolean;
+        landscape?: boolean;
+        printBackground?: boolean;
+        pageSize?: 'A4' | 'A3' | 'Letter';
+        copies?: number;
+        pageRanges?: Array<{ from: number; to: number }>;
+        htmlContent?: string;
+      }
+    ) => {
+      if (isPrintJobInFlight) {
+        return { success: false, error: '当前有打印指令正在发送，请稍候勿重复提交' };
+      }
+      isPrintJobInFlight = true;
+
+      let printWin: BrowserWindow | null = null;
+      let tmpHtmlPath: string | null = null;
+
+      try {
+        const callerWin =
+          BrowserWindow.fromWebContents(event.sender) ||
+          mainWindow ||
+          BrowserWindow.getAllWindows().find((w) => !w.isDestroyed()) ||
+          null;
+
+        const deviceName = typeof payload?.deviceName === 'string' ? payload.deviceName.trim() : '';
+        const silent = typeof payload?.silent === 'boolean' ? payload.silent : Boolean(deviceName);
+        const printOptions: any = {
+          silent,
+          printBackground: payload?.printBackground ?? true
+        };
+        if (deviceName) {
+          printOptions.deviceName = deviceName;
+        }
+        if (typeof payload?.landscape === 'boolean') {
+          printOptions.landscape = payload.landscape;
+        }
+        if (payload?.pageSize) {
+          printOptions.pageSize = payload.pageSize;
+        }
+        if (typeof payload?.copies === 'number' && Number.isFinite(payload.copies) && payload.copies > 1) {
+          printOptions.copies = Math.min(20, Math.max(1, Math.round(payload.copies)));
+        }
+        if (Array.isArray(payload?.pageRanges) && payload.pageRanges.length > 0) {
+          printOptions.pageRanges = payload.pageRanges;
+        }
+
+        let targetWebContents: any = null;
+
+        if (typeof payload?.htmlContent === 'string' && payload.htmlContent.trim().length > 0) {
+          // 专用离屏轻量化打印窗口：彻底摆脱主界面 fixed/overflow-hidden 裁剪，快速完整输出多页文档
+          printOptions.margins = { marginType: 'none' };
+          tmpHtmlPath = path.join(
+            os.tmpdir(),
+            `knd-scada-print-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.html`
+          );
+          fs.writeFileSync(tmpHtmlPath, payload.htmlContent, 'utf8');
+
+          printWin = new BrowserWindow({
+            show: false,
+            width: 1200,
+            height: 900,
+            backgroundColor: '#ffffff',
+            webPreferences: {
+              nodeIntegration: false,
+              contextIsolation: true,
+              sandbox: true,
+              backgroundThrottling: false
+            }
+          });
+
+          await Promise.race([
+            printWin.loadFile(tmpHtmlPath),
+            new Promise<void>((_, reject) => setTimeout(() => reject(new Error('加载打印文档超时')), 10000))
+          ]);
+
+          try {
+            await Promise.race([
+              printWin.webContents.executeJavaScript(
+                `Promise.all([...document.images].map(img => img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; }))).then(() => (document.fonts ? document.fonts.ready : true)).then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))`
+              ),
+              new Promise<void>((resolve) => setTimeout(resolve, 1500))
+            ]);
+          } catch {}
+
+          targetWebContents = printWin.webContents;
+        } else {
+          if (!callerWin || callerWin.isDestroyed()) {
+            return { success: false, error: '未找到可用打印窗口' };
+          }
+          targetWebContents = callerWin.webContents;
+        }
+
+        const timeoutMs = silent ? 20000 : 60000;
+        return await new Promise<{ success: boolean; error?: string }>((resolve) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve({ success: false, error: '打印驱动响应超时，请检查打印机队列状态' });
+            }
+          }, timeoutMs);
+
+          try {
+            targetWebContents.print(printOptions, (success: boolean, failureReason?: string) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (success) {
+                resolve({ success: true });
+              } else {
+                const reason = failureReason || '打印已取消或打印机未就绪';
+                resolve({ success: false, error: reason });
+              }
+            });
+          } catch (err: any) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve({ success: false, error: err?.message || '调用打印接口失败' });
+            }
+          }
+        });
+      } catch (e: any) {
+        return { success: false, error: e?.message || '打印执行异常' };
+      } finally {
+        isPrintJobInFlight = false;
+        if (printWin && !printWin.isDestroyed()) {
+          try {
+            printWin.destroy();
+          } catch {}
+        }
+        if (tmpHtmlPath) {
+          try {
+            if (fs.existsSync(tmpHtmlPath)) fs.unlinkSync(tmpHtmlPath);
+          } catch {}
+        }
+      }
+    }
+  );
+  // ---------------- 系统声音静音控制 IPC (凝思 Linx OS PulseAudio / PipeWire / ALSA 原生控制) ----------------
+  let currentSystemMuted: boolean | null = null;
+
+  const runAudioCommand = (
+    file: string,
+    args: string[],
+    timeoutMs = 2500,
+    extraEnv?: Record<string, string>
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
+    return new Promise((resolve) => {
+      try {
+        execFile(
+          file,
+          args,
+          {
+            timeout: timeoutMs,
+            env: {
+              ...process.env,
+              LC_ALL: 'C',
+              LANG: 'C',
+              ...(extraEnv || {})
+            }
+          },
+          (error, stdout, stderr) => {
+            resolve({
+              ok: !error,
+              stdout: String(stdout || ''),
+              stderr: String(stderr || '')
+            });
+          }
+        );
+      } catch (err: any) {
+        resolve({ ok: false, stdout: '', stderr: err?.message || 'execFile error' });
+      }
+    });
+  };
+
+  const getPulseExtraEnvCandidates = (): Array<Record<string, string> | undefined> => {
+    const candidates: Array<Record<string, string> | undefined> = [undefined];
+    if (process.platform === 'linux') {
+      try {
+        const runUserDir = '/run/user';
+        if (fs.existsSync(runUserDir)) {
+          const uidDirs = fs.readdirSync(runUserDir);
+          for (const uid of uidDirs) {
+            const pulseSocket = path.join(runUserDir, uid, 'pulse', 'native');
+            if (fs.existsSync(pulseSocket)) {
+              candidates.push({
+                XDG_RUNTIME_DIR: path.join(runUserDir, uid),
+                PULSE_SERVER: `unix:${pulseSocket}`
+              });
+            }
+          }
+        }
+      } catch {}
+    }
+    return candidates;
+  };
+
+  const parsePactlListSinksMute = (listOut: string, defaultSinkName: string): boolean | null => {
+    if (!listOut) return null;
+    const blocks = listOut.split(/(?=^Sink\s+#)/m).filter((b) => b.trim().length > 0);
+    if (blocks.length === 0) {
+      const m = listOut.match(/Mute:\s*(yes|no)/i);
+      return m ? /yes/i.test(m[1]) : null;
+    }
+
+    let targetBlock = defaultSinkName
+      ? blocks.find((b) => {
+          const nameMatch = b.match(/^\s*Name:\s*(.+)$/m);
+          return nameMatch && nameMatch[1].trim() === defaultSinkName.trim();
+        })
+      : undefined;
+
+    if (!targetBlock) {
+      targetBlock = blocks.find((b) => /^\s*State:\s*RUNNING/m.test(b)) || blocks[0];
+    }
+
+    const muteMatch = targetBlock.match(/^\s*Mute:\s*(yes|no)/im);
+    return muteMatch ? /yes/i.test(muteMatch[1]) : null;
+  };
+
+  const getLinuxSystemMute = async (): Promise<{ success: boolean; muted: boolean; method?: string; error?: string }> => {
+    const envCandidates = getPulseExtraEnvCandidates();
+
+    // 1. PulseAudio / PipeWire-pulse (pactl)
+    for (const extraEnv of envCandidates) {
+      const quickRes = await runAudioCommand('pactl', ['get-sink-mute', '@DEFAULT_SINK@'], 2000, extraEnv);
+      if (quickRes.ok) {
+        const m = quickRes.stdout.match(/Mute:\s*(yes|no)/i);
+        if (m) {
+          return { success: true, muted: /yes/i.test(m[1]), method: 'pactl' };
+        }
+      }
+
+      // 兼容凝思 OS 4.9 / Debian 旧版 PulseAudio (无 get-sink-mute 子命令)
+      const [infoRes, listRes] = await Promise.all([
+        runAudioCommand('pactl', ['info'], 2000, extraEnv),
+        runAudioCommand('pactl', ['list', 'sinks'], 2500, extraEnv)
+      ]);
+      if (listRes.ok) {
+        const defMatch = infoRes.ok ? infoRes.stdout.match(/^Default Sink:\s*(.+)$/im) : null;
+        const parsed = parsePactlListSinksMute(listRes.stdout, defMatch ? defMatch[1].trim() : '');
+        if (parsed !== null) {
+          return { success: true, muted: parsed, method: 'pactl-list' };
+        }
+      }
+    }
+
+    // 2. PipeWire (wpctl)
+    const wpRes = await runAudioCommand('wpctl', ['get-volume', '@DEFAULT_AUDIO_SINK@'], 2000);
+    if (wpRes.ok && wpRes.stdout.trim()) {
+      return {
+        success: true,
+        muted: /\[MUTED\]/i.test(wpRes.stdout),
+        method: 'wpctl'
+      };
+    }
+
+    // 3. ALSA 硬件混音器兜底 (amixer)
+    const amixerQueries: string[][] = [
+      ['-D', 'pulse', 'get', 'Master'],
+      ['get', 'Master'],
+      ['-c', '0', 'get', 'Master'],
+      ['-c', '1', 'get', 'Master'],
+      ['get', 'PCM'],
+      ['-c', '0', 'get', 'PCM'],
+      ['-c', '0', 'get', 'Speaker']
+    ];
+    for (const args of amixerQueries) {
+      const res = await runAudioCommand('amixer', args, 2000);
+      if (res.ok && /\[(on|off)\]/i.test(res.stdout)) {
+        const hasOn = /\[on\]/i.test(res.stdout);
+        const hasOff = /\[off\]/i.test(res.stdout);
+        return {
+          success: true,
+          muted: hasOff && !hasOn,
+          method: 'amixer'
+        };
+      }
+    }
+
+    return {
+      success: false,
+      muted: currentSystemMuted ?? false,
+      error: '未检测到可用的 Linux 音频控制接口 (pactl / wpctl / amixer)'
+    };
+  };
+
+  const setLinuxSystemMute = async (muted: boolean): Promise<{ success: boolean; muted: boolean; method?: string; error?: string }> => {
+    const muteVal = muted ? '1' : '0';
+    const amixerState = muted ? 'mute' : 'unmute';
+    const methods: string[] = [];
+
+    // 1. PipeWire (wpctl)
+    const wpRes = await runAudioCommand('wpctl', ['set-mute', '@DEFAULT_AUDIO_SINK@', muteVal], 2000);
+    if (wpRes.ok) {
+      methods.push('wpctl');
+    }
+
+    // 2. PulseAudio (pactl) - 静音/取消静音默认输出及所有输出设备
+    let pactlSucceeded = false;
+    const envCandidates = getPulseExtraEnvCandidates();
+    for (const extraEnv of envCandidates) {
+      const defRes = await runAudioCommand('pactl', ['set-sink-mute', '@DEFAULT_SINK@', muteVal], 2000, extraEnv);
+      const listShort = await runAudioCommand('pactl', ['list', 'short', 'sinks'], 2000, extraEnv);
+
+      let anySinkOk = defRes.ok;
+      if (listShort.ok && listShort.stdout.trim()) {
+        const lines = listShort.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        for (const line of lines) {
+          const sinkId = line.split(/\s+/)[0];
+          if (sinkId) {
+            const r = await runAudioCommand('pactl', ['set-sink-mute', sinkId, muteVal], 2000, extraEnv);
+            if (r.ok) anySinkOk = true;
+          }
+        }
+      }
+
+      if (anySinkOk) {
+        pactlSucceeded = true;
+        methods.push('pactl');
+        // 若为取消静音，额外兜底确保 ALSA 底层 Master/Speaker 未处于硬件静音锁定状态
+        if (!muted) {
+          const hwCheck = await runAudioCommand('amixer', ['-c', '0', 'get', 'Master'], 1500);
+          if (hwCheck.ok && /\[off\]/i.test(hwCheck.stdout) && !/\[on\]/i.test(hwCheck.stdout)) {
+            await runAudioCommand('amixer', ['-q', '-c', '0', 'sset', 'Master', 'unmute'], 1500);
+            await runAudioCommand('amixer', ['-q', '-c', '0', 'sset', 'Speaker', 'unmute'], 1500);
+            await runAudioCommand('amixer', ['-q', '-c', '0', 'sset', 'Headphone', 'unmute'], 1500);
+          }
+        }
+        break;
+      }
+    }
+
+    // 3. 纯 ALSA 或未连接 PulseAudio 时，使用 amixer 直接控制声卡硬件静音
+    if (!pactlSucceeded && methods.length === 0) {
+      const amixerTargets: string[][] = [
+        ['-D', 'pulse', 'sset', 'Master', amixerState],
+        ['sset', 'Master', amixerState],
+        ['-c', '0', 'sset', 'Master', amixerState],
+        ['-c', '1', 'sset', 'Master', amixerState],
+        ['-c', '0', 'sset', 'PCM', amixerState]
+      ];
+      let amixerOk = false;
+      for (const args of amixerTargets) {
+        const r = await runAudioCommand('amixer', args, 2000);
+        if (r.ok) {
+          amixerOk = true;
+          if (args[0] === '-D' || args[0] === 'sset') break;
+        }
+      }
+      if (amixerOk) {
+        if (!muted) {
+          await runAudioCommand('amixer', ['-q', '-c', '0', 'sset', 'Speaker', 'unmute'], 1500);
+          await runAudioCommand('amixer', ['-q', '-c', '0', 'sset', 'Headphone', 'unmute'], 1500);
+        }
+        methods.push('amixer');
+      }
+    }
+
+    if (methods.length === 0) {
+      return {
+        success: false,
+        muted,
+        error: '系统声音静音控制失败，请检查系统是否安装 pactl 或 amixer'
+      };
+    }
+
+    return {
+      success: true,
+      muted,
+      method: methods.join('+')
+    };
+  };
+
+  const getWindowsAudioScript = (action: 'get' | 'mute' | 'unmute') => {
+    const coreAudio = [
+      '$ErrorActionPreference = "Stop"',
+      'Add-Type -TypeDefinition @"',
+      'using System;',
+      'using System.Runtime.InteropServices;',
+      '[Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+      'interface IAudioEndpointVolume {',
+      '  int _0(); int _1(); int _2(); int _3();',
+      '  int _4(); int _5(); int _6(); int _7();',
+      '  int _8(); int _9(); int _10();',
+      '  int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);',
+      '  int GetMute(out bool pbMute);',
+      '}',
+      '[Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+      'interface IMMDevice {',
+      '  int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);',
+      '}',
+      '[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+      'interface IMMDeviceEnumerator {',
+      '  int _0();',
+      '  int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);',
+      '}',
+      '[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]',
+      'class MMDeviceEnumerator {}',
+      'public class ScadaAudioHelper {',
+      '  private static IAudioEndpointVolume GetEndpoint() {',
+      '    var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());',
+      '    IMMDevice dev;',
+      '    Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, 0, out dev));',
+      '    Guid iid = typeof(IAudioEndpointVolume).GUID;',
+      '    object epObj;',
+      '    Marshal.ThrowExceptionForHR(dev.Activate(ref iid, 23, IntPtr.Zero, out epObj));',
+      '    return (IAudioEndpointVolume)epObj;',
+      '  }',
+      '  public static bool GetMute() { bool m; Marshal.ThrowExceptionForHR(GetEndpoint().GetMute(out m)); return m; }',
+      '  public static void SetMute(bool m) { Guid g = Guid.Empty; Marshal.ThrowExceptionForHR(GetEndpoint().SetMute(m, ref g)); }',
+      '}',
+      '"@'
+    ];
+    if (action === 'get') {
+      coreAudio.push('if ([ScadaAudioHelper]::GetMute()) { "MUTED" } else { "UNMUTED" }');
+    } else if (action === 'mute') {
+      coreAudio.push('[ScadaAudioHelper]::SetMute($true); "MUTED"');
+    } else {
+      coreAudio.push('[ScadaAudioHelper]::SetMute($false); "UNMUTED"');
+    }
+    return coreAudio.join('\n');
+  };
+
+  const getSystemMuteState = async (): Promise<{ success: boolean; muted: boolean; method?: string; error?: string }> => {
+    if (process.platform === 'linux') {
+      const res = await getLinuxSystemMute();
+      if (res.success) currentSystemMuted = res.muted;
+      return res;
+    }
+    if (process.platform === 'win32') {
+      const encoded = Buffer.from(getWindowsAudioScript('get'), 'utf16le').toString('base64');
+      const res = await runAudioCommand('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 3500);
+      if (res.ok) {
+        const muted = /\bMUTED\b/i.test(res.stdout) && !/\bUNMUTED\b/i.test(res.stdout);
+        currentSystemMuted = muted;
+        return { success: true, muted, method: 'win32-coreaudio' };
+      }
+      return { success: false, muted: currentSystemMuted ?? false, error: res.stderr || 'Windows 音频状态查询失败' };
+    }
+    if (process.platform === 'darwin') {
+      const res = await runAudioCommand('osascript', ['-e', 'output muted of (get volume settings)'], 2000);
+      if (res.ok) {
+        const muted = /true/i.test(res.stdout);
+        currentSystemMuted = muted;
+        return { success: true, muted, method: 'osascript' };
+      }
+      return { success: false, muted: currentSystemMuted ?? false, error: res.stderr || 'macOS 音频状态查询失败' };
+    }
+    return { success: false, muted: currentSystemMuted ?? false, error: `不支持的系统平台: ${process.platform}` };
+  };
+
+  const setSystemMuteState = async (muted: boolean): Promise<{ success: boolean; muted: boolean; method?: string; error?: string }> => {
+    const targetMuted = Boolean(muted);
+    if (process.platform === 'linux') {
+      const res = await setLinuxSystemMute(targetMuted);
+      if (res.success) currentSystemMuted = res.muted;
+      return res;
+    }
+    if (process.platform === 'win32') {
+      const encoded = Buffer.from(getWindowsAudioScript(targetMuted ? 'mute' : 'unmute'), 'utf16le').toString('base64');
+      const res = await runAudioCommand('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 3500);
+      if (res.ok) {
+        currentSystemMuted = targetMuted;
+        return { success: true, muted: targetMuted, method: 'win32-coreaudio' };
+      }
+      return { success: false, muted: targetMuted, error: res.stderr || 'Windows 静音设置失败' };
+    }
+    if (process.platform === 'darwin') {
+      const expr = targetMuted ? 'set volume with output muted' : 'set volume without output muted';
+      const res = await runAudioCommand('osascript', ['-e', expr], 2000);
+      if (res.ok) {
+        currentSystemMuted = targetMuted;
+        return { success: true, muted: targetMuted, method: 'osascript' };
+      }
+      return { success: false, muted: targetMuted, error: res.stderr || 'macOS 静音设置失败' };
+    }
+    return { success: false, muted: targetMuted, error: `不支持的系统平台: ${process.platform}` };
+  };
+
+  const broadcastSystemAudioState = (payload: { muted: boolean; method?: string; success?: boolean }) => {
+    if (daemonBarWindow && !daemonBarWindow.isDestroyed()) {
+      daemonBarWindow.webContents.send('scada:audio-updated', payload);
+    }
+    if (startMenuWindow && !startMenuWindow.isDestroyed()) {
+      startMenuWindow.webContents.send('scada:audio-updated', payload);
+    }
+    if (userMenuWindow && !userMenuWindow.isDestroyed()) {
+      userMenuWindow.webContents.send('scada:audio-updated', payload);
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('scada:audio-updated', payload);
+    }
+    moduleWindows.forEach((win) => {
+      if (!win.isDestroyed()) {
+        win.webContents.send('scada:audio-updated', payload);
+      }
+    });
+  };
+
+  ipcMain.handle('audio:get-mute', async () => {
+    return await getSystemMuteState();
+  });
+
+  ipcMain.handle('audio:set-mute', async (_event, muted: boolean) => {
+    const res = await setSystemMuteState(Boolean(muted));
+    if (res.success) {
+      broadcastSystemAudioState({ muted: res.muted, method: res.method, success: true });
+    }
+    return res;
+  });
+
+  ipcMain.handle('audio:toggle-mute', async () => {
+    const current = await getSystemMuteState();
+    const baseMuted = current.success ? current.muted : (currentSystemMuted ?? false);
+    const nextMuted = !baseMuted;
+    const res = await setSystemMuteState(nextMuted);
+    if (res.success) {
+      broadcastSystemAudioState({ muted: res.muted, method: res.method, success: true });
+    }
+    return res;
+  });
 }
 
 // App lifecycle with Single Instance Lock for Windows & Linux
@@ -2200,18 +3092,13 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(() => {
-    crashMonitor.init(() => daemonBarWindow);
+    crashMonitor.init(() => daemonBarWindow, () => exitAllScadaProcesses());
     enableIndustrialStayAwake();
     setupIpcHandlers();
+    startupUsersFetchPromise = fetchScadaUsersOnceOnStartup();
     
     // 1. 创建常驻系统底部的“总管底栏进程” (深瑞模式：常驻桌面底部，不遮挡凝思桌面，没有多余大窗口)
     createDaemonBarWindow();
-
-    // 2. 后台静默预热系统菜单与用户菜单窗口 (内存预先解析完成，点击时即时瞬开，彻底杜绝等待过渡)
-    setTimeout(() => {
-      createStartMenuWindow();
-      createUserMenuWindow();
-    }, 150);
 
     // 异步清理历史累积的 Chromium 磁盘缓存与临时碎片，彻底消除第二天开机冷启动缓慢
     try {
@@ -2219,13 +3106,35 @@ if (!gotTheLock) {
       session.defaultSession.clearCache().catch(() => {});
     } catch {}
 
-    // 3. 程序启动后自动打开常驻“全站告警”窗口（保证从启动起持续接收告警，关闭仅隐藏到后台）与“监控运行”主窗口
+    // 2. 错峰启动主监控渲染窗口，避免多渲染进程在冷启动瞬间同时抢占凝思工控机 CPU 与 Mesa 软渲染线程
+    let secondaryStarted = false;
+    const startSecondaryWindows = () => {
+      if (secondaryStarted || isAppQuitting) return;
+      secondaryStarted = true;
+      setTimeout(() => {
+        if (!isAppQuitting) openModuleWindow('alarm-window', false, false);
+      }, 400);
+      setTimeout(() => {
+        if (!isAppQuitting && (!startMenuWindow || startMenuWindow.isDestroyed())) {
+          createStartMenuWindow();
+        }
+      }, 900);
+      setTimeout(() => {
+        if (!isAppQuitting && (!userMenuWindow || userMenuWindow.isDestroyed())) {
+          createUserMenuWindow();
+        }
+      }, 1200);
+    };
+
     setTimeout(() => {
-      openModuleWindow('alarm-window', false, false);
-    }, 300);
-    setTimeout(() => {
-      openModuleWindow('monitor-screen', false, true);
-    }, 550);
+      if (isAppQuitting) return;
+      const monitorWin = openModuleWindow('monitor-screen', false, true);
+      if (monitorWin && !monitorWin.isDestroyed()) {
+        monitorWin.once('ready-to-show', () => startSecondaryWindows());
+      }
+      // 保底：即使首屏加载较慢，1800ms 后依然拉起常驻全站告警与菜单预热
+      setTimeout(startSecondaryWindows, 1800);
+    }, 150);
 
     // 4. 凝思 X11 桌面防遮挡守护：仅在需要时轻量置顶，避免每秒高频刷新 _NET_WM_STATE 引发窗口关闭竞态
     setInterval(() => {

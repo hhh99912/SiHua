@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { 
   ShieldCheck, 
   LogIn, 
@@ -17,25 +17,39 @@ import {
   Radio,
   Sparkles
 } from 'lucide-vue-next';
-import { currentUser, loginUser, PRESET_USERS } from '../utils/auth';
+import {
+  loginUser,
+  scadaUserList,
+  isUsersLoading,
+  usersLoadError,
+  ensureScadaUsersLoaded
+} from '../utils/auth';
 
 const emit = defineEmits<{
   (e: 'login:success'): void;
 }>();
 
-// User List from PRESET_USERS
-const userList = computed(() => PRESET_USERS);
+const userList = computed(() => scadaUserList.value);
 
-// Form state - Default to first user
-const selectedUsername = ref(PRESET_USERS[0]?.username || '111');
+const selectedUsername = ref(scadaUserList.value[0]?.username || '');
 const password = ref('');
 const showPassword = ref(false);
 const errorMessage = ref('');
 const isSubmitting = ref(false);
 
-// Active selected user profile details
+watch(
+  userList,
+  (list) => {
+    if (!list.length) return;
+    if (!selectedUsername.value || !list.some((u) => u.username === selectedUsername.value)) {
+      selectedUsername.value = list[0].username;
+    }
+  },
+  { immediate: true }
+);
+
 const currentSelectedUser = computed(() => {
-  return PRESET_USERS.find(u => u.username === selectedUsername.value) || PRESET_USERS[0];
+  return scadaUserList.value.find(u => u.username === selectedUsername.value) || scadaUserList.value[0];
 });
 
 // Prominent Real-time SCADA Industrial Clock
@@ -82,6 +96,7 @@ const handleLogin = () => {
 onMounted(() => {
   updateTime();
   timerId = setInterval(updateTime, 1000);
+  ensureScadaUsersLoaded();
 });
 
 onBeforeUnmount(() => {
@@ -210,15 +225,19 @@ onBeforeUnmount(() => {
               <User class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <select
                 v-model="selectedUsername"
-                class="w-full appearance-none bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-xl pl-9 pr-10 py-2.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-hidden transition-colors cursor-pointer"
+                :disabled="userList.length === 0"
+                class="w-full appearance-none bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-xl pl-9 pr-10 py-2.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-hidden transition-colors cursor-pointer disabled:opacity-60"
               >
+                <option v-if="userList.length === 0" value="" disabled class="bg-slate-900 text-slate-400">
+                  {{ isUsersLoading ? '正在加载用户列表...' : (usersLoadError || '暂无可用用户') }}
+                </option>
                 <option
                   v-for="u in userList"
-                  :key="u.username"
+                  :key="u.id"
                   :value="u.username"
                   class="bg-slate-900 text-white py-2"
                 >
-                  {{ u.name }}
+                  {{ u.userAlias || u.userName || u.name }}
                 </option>
               </select>
               <ChevronDown class="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />

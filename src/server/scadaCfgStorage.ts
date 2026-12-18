@@ -21,6 +21,7 @@ export const BASE_CFG_FILE = path.join(CFG_DIR, 'base.json');
 
 export const DEFAULT_BASE_CONFIG = {
   SAFE_DATA_START: "2025-05-06",
+  ICON_NAME: "",
   description: "GE-SCADA 现场基础运行配置文件 (支持工程师现场配置安全运行起始日期与站所基础参数)",
   station_name: "智能变电站"
 };

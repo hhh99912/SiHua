@@ -34,12 +34,18 @@ interface Props {
   previewMode?: boolean;
   canvasScale?: number;
   previewZoom?: number;
+  originX?: number;
+  originY?: number;
+  depth?: number;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   previewMode: false,
   canvasScale: 1,
-  previewZoom: 1
+  previewZoom: 1,
+  originX: 0,
+  originY: 0,
+  depth: 0
 });
 const emit = defineEmits<{
   (e: 'jump:screen', screenId: string): void;
@@ -94,6 +100,11 @@ const shouldOverflowVisible = computed(() => {
       :component="component"
       :datasets="datasets"
       :preview-mode="previewMode"
+      :canvas-scale="canvasScale"
+      :preview-zoom="previewZoom"
+      :origin-x="originX"
+      :origin-y="originY"
+      :depth="depth"
       @jump:screen="emit('jump:screen', $event)"
       class="pointer-events-auto"
     />
@@ -114,6 +125,10 @@ const shouldOverflowVisible = computed(() => {
       :component="component"
       :datasets="datasets"
       :preview-mode="previewMode"
+      :canvas-scale="canvasScale"
+      :preview-zoom="previewZoom"
+      :origin-x="originX"
+      :origin-y="originY"
     />
 
     <!-- 5. Polyline / Orthogonal Bus Routing -->
@@ -122,6 +137,10 @@ const shouldOverflowVisible = computed(() => {
       :component="component"
       :datasets="datasets"
       :preview-mode="previewMode"
+      :canvas-scale="canvasScale"
+      :preview-zoom="previewZoom"
+      :origin-x="originX"
+      :origin-y="originY"
     />
 
     <!-- 6. Status Indicator / Signal LED Light (0: 停止/分闸, 1: 运行/合闸, 2: 故障/告警) -->
@@ -291,6 +310,10 @@ const shouldOverflowVisible = computed(() => {
       v-else
       :component="component"
       :preview-mode="previewMode"
+      :canvas-scale="canvasScale"
+      :preview-zoom="previewZoom"
+      :origin-x="originX"
+      :origin-y="originY"
     />
   </div>
 </template>

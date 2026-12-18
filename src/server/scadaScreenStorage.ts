@@ -215,6 +215,7 @@ export function loadAllScreensFromDisk(): {
   files: string[];
   skippedFiles: Array<{ filename: string; reason: string }>;
   indexScreen: { indexScreenName: string; indexScreenId: string };
+  renamedHints: Record<string, string>;
 } {
   const dir = getStorageDirectory();
   let entries: fs.Dirent[] = [];
@@ -234,12 +235,15 @@ export function loadAllScreensFromDisk(): {
   // 筛选所有 .json 文件（排除隐藏文件）
   let jsonFiles = entries
     .filter(e => e.isFile() && e.name.toLowerCase().endsWith('.json') && !e.name.startsWith('.'))
-    .map(e => e.name);
+    .map(e => e.name)
+    .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   // 逐一进行合理性检测
   let loadedScreens: ScreenItem[] = [];
   let validFiles: string[] = [];
   let skippedFiles: Array<{ filename: string; reason: string }> = [];
+  const renamedHints: Record<string, string> = {};
+  const usedIds = new Set<string>();
 
   for (const filename of jsonFiles) {
     const filePath = path.join(dir, filename);
@@ -255,9 +259,19 @@ export function loadAllScreensFromDisk(): {
         continue;
       }
 
-      const fallbackName = filename.replace(/\.json$/i, '');
-      const screenName = (parsed.name || parsed.screen?.name || fallbackName).trim();
-      const screenId = parsed.id || parsed.screen?.id || `screen-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const fileBaseName = filename.replace(/\.json$/i, '').trim();
+      const internalName = String(parsed.name || parsed.screen?.name || '').trim();
+      // 一切以 graph 目录下的真实文件名为准
+      const screenName = fileBaseName || internalName;
+      if (internalName && screenName && internalName !== screenName) {
+        renamedHints[screenName] = internalName;
+      }
+
+      let screenId = String(parsed.id || parsed.screen?.id || `screen-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`).trim();
+      if (!screenId || usedIds.has(screenId)) {
+        screenId = `${screenId || 'screen'}__${fileBaseName}`;
+      }
+      usedIds.add(screenId);
 
       const screenConfig = parsed.screen || {
         id: screenId,
@@ -298,7 +312,9 @@ export function loadAllScreensFromDisk(): {
     ensureAtLeastOneValidScreen(true);
     // 重新载入
     try {
-      const reEntries = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.json') && !f.startsWith('.'));
+      const reEntries = fs.readdirSync(dir)
+        .filter(f => f.toLowerCase().endsWith('.json') && !f.startsWith('.'))
+        .sort((a, b) => a.localeCompare(b, 'zh-CN'));
       for (const fn of reEntries) {
         const fp = path.join(dir, fn);
         try {
@@ -306,12 +322,12 @@ export function loadAllScreensFromDisk(): {
           const p = JSON.parse(c);
           if (validateScreenJson(p, fn).valid) {
             const sid = p.id || p.screen?.id || `screen-${Date.now()}`;
-            const sname = (p.name || p.screen?.name || fn.replace(/\.json$/i, '')).trim();
+            const sname = fn.replace(/\.json$/i, '').trim() || String(p.name || p.screen?.name || '').trim();
             loadedScreens.push({
               id: sid,
               name: sname,
               description: p.description || '',
-              screen: p.screen || { id: sid, name: sname, width: 1980, height: 1100, backgroundColor: '#000000' },
+              screen: { ...(p.screen || { width: 1980, height: 1100, backgroundColor: '#000000' }), id: sid, name: sname },
               components: p.components || []
             });
             validFiles.push(fn);
@@ -321,15 +337,29 @@ export function loadAllScreensFromDisk(): {
     } catch {}
   }
 
-  // 获取当前主索引大屏配置
+  // 获取当前主索引大屏配置，并与 graph/ 真实文件名校对
   let indexConfig = getIndexScreenConfig();
-  // 若未配置，默认以第一个合理的 JSON 大屏为主索引大屏
-  if (!indexConfig.indexScreenName && loadedScreens.length > 0) {
-    indexConfig = {
-      indexScreenName: loadedScreens[0].name,
-      indexScreenId: loadedScreens[0].id
-    };
-    setIndexScreenConfig(indexConfig.indexScreenName, indexConfig.indexScreenId);
+  if (loadedScreens.length > 0) {
+    const matchedIdx = loadedScreens.find(
+      s =>
+        (indexConfig.indexScreenId && s.id === indexConfig.indexScreenId) ||
+        (indexConfig.indexScreenName && (
+          s.name.trim().toLowerCase() === indexConfig.indexScreenName.trim().toLowerCase() ||
+          renamedHints[s.name]?.toLowerCase() === indexConfig.indexScreenName.trim().toLowerCase()
+        ))
+    );
+    if (matchedIdx) {
+      if (matchedIdx.name !== indexConfig.indexScreenName || matchedIdx.id !== indexConfig.indexScreenId) {
+        indexConfig = { indexScreenName: matchedIdx.name, indexScreenId: matchedIdx.id };
+        setIndexScreenConfig(indexConfig.indexScreenName, indexConfig.indexScreenId);
+      }
+    } else if (!indexConfig.indexScreenName) {
+      indexConfig = {
+        indexScreenName: loadedScreens[0].name,
+        indexScreenId: loadedScreens[0].id
+      };
+      setIndexScreenConfig(indexConfig.indexScreenName, indexConfig.indexScreenId);
+    }
   }
 
   return {
@@ -339,8 +369,56 @@ export function loadAllScreensFromDisk(): {
     count: loadedScreens.length,
     files: validFiles,
     skippedFiles,
-    indexScreen: indexConfig
+    indexScreen: indexConfig,
+    renamedHints
   };
+}
+
+/**
+ * 直接重命名 graph 目录下的大屏 JSON 文件并同步更新内部 name 字段
+ */
+export function renameScreenOnDisk(
+  oldName: string,
+  newName: string
+): { success: boolean; skipped?: boolean; filename?: string; error?: string } {
+  const dir = getStorageDirectory();
+  try {
+    const rawOld = String(oldName || '').trim();
+    const rawNew = String(newName || '').trim();
+    if (!rawOld || !rawNew) {
+      return { success: false, error: '原名称与新名称不能为空' };
+    }
+
+    const oldFilename = `${sanitizeScreenFilename(rawOld)}.json`;
+    const newFilename = `${sanitizeScreenFilename(rawNew)}.json`;
+    const oldFilePath = path.join(dir, oldFilename);
+    const newFilePath = path.join(dir, newFilename);
+
+    if (!fs.existsSync(oldFilePath)) {
+      return { success: true, skipped: true, filename: newFilename };
+    }
+
+    const isSameCaseInsensitive = path.resolve(oldFilePath).toLowerCase() === path.resolve(newFilePath).toLowerCase();
+    if (!isSameCaseInsensitive && fs.existsSync(newFilePath)) {
+      return { success: false, error: `目标画面文件「${newFilename}」已存在` };
+    }
+
+    const parsed = JSON.parse(fs.readFileSync(oldFilePath, 'utf-8'));
+    parsed.name = rawNew;
+    if (parsed.screen && typeof parsed.screen === 'object') {
+      parsed.screen.name = rawNew;
+    }
+    parsed.updatedAt = new Date().toISOString();
+
+    if (oldFilePath !== newFilePath) {
+      fs.renameSync(oldFilePath, newFilePath);
+    }
+    fs.writeFileSync(newFilePath, JSON.stringify(parsed, null, 2), 'utf-8');
+    return { success: true, filename: newFilename };
+  } catch (err: any) {
+    console.error(`[SCADA Storage] 重命名大屏「${oldName} -> ${newName}」失败:`, err);
+    return { success: false, error: err?.message || '重命名大屏文件失败' };
+  }
 }
 
 /**
@@ -362,16 +440,20 @@ export function saveOneScreenToDisk(
     const newFilename = `${sanitizeScreenFilename(currentName)}.json`;
     const newFilePath = path.join(dir, newFilename);
 
-    // 如果提供了旧名称，且旧文件名与新文件名不一致，清理旧名称文件
+    // 如果提供了旧名称，且旧文件名与新文件名不一致，清理或迁移旧名称文件
     if (oldName && oldName.trim() && oldName.trim() !== currentName) {
       const oldFilename = `${sanitizeScreenFilename(oldName.trim())}.json`;
       const oldFilePath = path.join(dir, oldFilename);
       if (fs.existsSync(oldFilePath) && oldFilePath !== newFilePath) {
         try {
-          fs.unlinkSync(oldFilePath);
-          console.log(`[SCADA Storage] 大屏重命名，删除旧文件: ${oldFilename}`);
+          if (path.resolve(oldFilePath).toLowerCase() === path.resolve(newFilePath).toLowerCase()) {
+            fs.renameSync(oldFilePath, newFilePath);
+          } else {
+            fs.unlinkSync(oldFilePath);
+            console.log(`[SCADA Storage] 大屏重命名，删除旧文件: ${oldFilename}`);
+          }
         } catch (e) {
-          console.warn(`[SCADA Storage] 删除旧文件失败:`, e);
+          console.warn(`[SCADA Storage] 处理旧文件失败:`, e);
         }
       }
     }

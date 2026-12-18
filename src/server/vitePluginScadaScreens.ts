@@ -1,7 +1,10 @@
 import type { Plugin } from 'vite';
+import http from 'http';
+import https from 'https';
 import {
   loadAllScreensFromDisk,
   saveOneScreenToDisk,
+  renameScreenOnDisk,
   deleteScreenFromDisk,
   getStorageConfig,
   ensureAtLeastOneValidScreen,
@@ -86,6 +89,42 @@ function sendJson(res: any, statusCode: number, data: any) {
   res.end(JSON.stringify(data));
 }
 
+function resolveScadaUsersEndpoint(): string {
+  const defaultOrigin = 'http://127.0.0.1:36581';
+  try {
+    const cfg = getBaseConfig() as Record<string, any> | null;
+    const raw = String(cfg?.SCADA_API_URL || cfg?.scadaApiUrl || process.env.SCADA_API_URL || '').trim();
+    if (raw) {
+      const normalized = raw.replace(/\/+$/, '');
+      if (normalized.endsWith('/api/scada/users')) return normalized;
+      if (normalized.endsWith('/api/scada')) return `${normalized}/users`;
+      const u = new URL(normalized);
+      return `${u.origin}/api/scada/users`;
+    }
+  } catch {}
+  return `${defaultOrigin}/api/scada/users`;
+}
+
+function proxyGetJson(targetUrl: string, timeoutMs = 5000): Promise<{ statusCode: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const client = targetUrl.startsWith('https://') ? https : http;
+    const req = client.get(targetUrl, { timeout: timeoutMs }, (resp) => {
+      let body = '';
+      resp.setEncoding('utf8');
+      resp.on('data', (chunk) => {
+        body += chunk;
+      });
+      resp.on('end', () => {
+        resolve({ statusCode: resp.statusCode || 200, body });
+      });
+    });
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timeout'));
+    });
+    req.on('error', reject);
+  });
+}
+
 /**
  * SCADA 大屏 JSON 磁盘文件存储 Vite 插件
  * 目录固定在运行根目录同级 graph/ 文件夹下，配置在 cfg/ 文件夹下
@@ -141,6 +180,24 @@ function registerEndpoints(middlewares: any) {
 
       // ==================== SCADA 开放标准接口 (/api/scada/*) ====================
       if (isScadaApi) {
+        // 0. GET /api/scada/users - 代理转发至真实 C++ SCADA HTTP 用户列表接口 (user_define)
+        if (method === 'GET' && pathname === '/api/scada/users') {
+          const targetUrl = resolveScadaUsersEndpoint();
+          try {
+            const upstream = await proxyGetJson(targetUrl, 5000);
+            res.statusCode = upstream.statusCode || 200;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            return res.end(upstream.body);
+          } catch (err: any) {
+            return sendJson(res, 503, {
+              code: 503,
+              data: [],
+              total: 0,
+              msg: `无法连接 SCADA 用户接口 (${targetUrl}): ${err?.message || '连接失败'}`
+            });
+          }
+        }
+
         // 1. GET /api/scada/config - 全站层级模型与全量配置
         if (method === 'GET' && pathname === '/api/scada/config') {
           const pretty = parsedUrl.searchParams.get('pretty') === '1';
@@ -458,6 +515,13 @@ function registerEndpoints(middlewares: any) {
           return sendJson(res, 400, { success: false, error: '大屏数据及名称不能为空' });
         }
         const result = saveOneScreenToDisk(body.screen, body.oldName);
+        return sendJson(res, 200, result);
+      }
+
+      // 5.5 POST /api/screens/rename - 直接重命名 graph/<oldName>.json 到 graph/<newName>.json
+      if (method === 'POST' && pathname === '/api/screens/rename') {
+        const body = await parseJsonBody(req);
+        const result = renameScreenOnDisk(body?.oldName, body?.newName);
         return sendJson(res, 200, result);
       }
 

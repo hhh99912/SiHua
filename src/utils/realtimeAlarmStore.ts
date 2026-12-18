@@ -413,15 +413,7 @@ export async function pollRealtimeAlarmsOnce(): Promise<void> {
       syncAlarmConfirmSnapshot().catch(() => {});
     }
 
-    gcCheckCounter++;
-    if (gcCheckCounter >= 120) {
-      gcCheckCounter = 0;
-      if (typeof window !== 'undefined' && (window as any).gc) {
-        try {
-          (window as any).gc();
-        } catch {}
-      }
-    }
+    gcCheckCounter = 0;
   } catch {
     // 忽略偶发网络波动
   } finally {

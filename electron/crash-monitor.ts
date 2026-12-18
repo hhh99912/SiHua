@@ -70,6 +70,8 @@ export class ScadaCrashMonitor {
   private startTime = Date.now();
   private lastReport: RebootDiagnosisReport | null = null;
   private getWindowFn: (() => BrowserWindow | null) | null = null;
+  private onCleanSignalFn: (() => void) | null = null;
+  private isShuttingDown = false;
 
   constructor() {
     // 确定日志目录：如果是已打包程序，位于程序同级 logs/；开发模式位于工程根目录 logs/
@@ -90,8 +92,10 @@ export class ScadaCrashMonitor {
     this.cleanExitFlagFile = path.join(this.logsDir, '.clean_shutdown_marker');
   }
 
-  public init(getWindow: () => BrowserWindow | null) {
+  public init(getWindow: () => BrowserWindow | null, onCleanSignal?: () => void) {
     this.getWindowFn = getWindow;
+    this.onCleanSignalFn = onCleanSignal || null;
+    this.isShuttingDown = false;
 
     // 1. 在开机首刻分析上一次退出情况
     this.lastReport = this.analyzePreviousSession();
@@ -463,10 +467,23 @@ export class ScadaCrashMonitor {
       });
     });
 
-    // 监听 POSIX 安全退出信号 (SIGINT, SIGTERM)
+    // 监听 POSIX 安全退出信号 (SIGINT, SIGTERM, SIGHUP) 并立即触发干净退出
     const handleCleanSignal = (signal: string) => {
-      this.logBlackboxLine(`[SIGNAL_RECEIVED] 收到系统信号 ${signal}，正在执行安全关机归档...`);
+      if (this.isShuttingDown) return;
+      this.isShuttingDown = true;
+      this.logBlackboxLine(`[SIGNAL_RECEIVED] 收到系统信号 ${signal}，正在执行安全关机归档并退出...`);
       this.markCleanExit();
+      if (this.onCleanSignalFn) {
+        try {
+          this.onCleanSignalFn();
+          return;
+        } catch {}
+      }
+      try {
+        app.quit();
+      } catch {
+        process.exit(0);
+      }
     };
 
     process.on('SIGINT', () => handleCleanSignal('SIGINT'));
@@ -487,8 +504,8 @@ export class ScadaCrashMonitor {
 
     // 1. 渲染进程异常消失 (OOM, killed, crashed)
     win.webContents.on('render-process-gone', (_event, details) => {
-      // 窗口主动关闭或正常退出时不再视为崩溃，严禁在 teardown 阶段弹出同步 GTK 对话框引发段错误
-      if (isWinClosing || win.isDestroyed() || details.reason === 'clean-exit') {
+      // 窗口主动关闭或程序正在正常退出时不再视为崩溃，严禁弹出异常中断提示框
+      if (this.isShuttingDown || isWinClosing || win.isDestroyed() || details.reason === 'clean-exit') {
         this.logBlackboxLine(`[INFO_RENDERER_EXIT] 渲染器随窗口关闭正常退出: reason=${details.reason}`);
         return;
       }
@@ -539,6 +556,11 @@ export class ScadaCrashMonitor {
    * 标记正常退出
    */
   public markCleanExit() {
+    this.isShuttingDown = true;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     try {
       fs.writeFileSync(this.cleanExitFlagFile, JSON.stringify({
         cleanShutdownAt: new Date().toISOString(),

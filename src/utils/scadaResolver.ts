@@ -143,6 +143,7 @@ export function parseStrictNumber(val: any, fallback = 0): number {
  * Global High-Performance SCADA Point Hash Cache (O(1) Direct Lookup)
  */
 const globalPointIndex = new Map<string, any>();
+const missingPointKeys = new Set<string>();
 let lastIndexedDatasetsRef: DatasetItem[] | null = null;
 let lastIndexedTimestamp = 0;
 
@@ -214,6 +215,7 @@ export function syncDatasetFastIndex(datasets?: DatasetItem[]) {
   }
 
   if (datasets && datasets.length > 0) {
+    missingPointKeys.clear();
     lastIndexedDatasetsRef = datasets;
     lastIndexedTimestamp = Date.now();
 
@@ -358,9 +360,13 @@ export function resolveDataPointValue(
     }
   }
 
-  // 2. Fast O(1) hash map lookup
+  // 2. Fast O(1) hash map lookup & negative miss cache (prevents O(devices*points) scans on foreign point IDs)
   if (cleanKey && globalPointIndex.has(cleanKey)) {
     return globalPointIndex.get(cleanKey);
+  }
+  const missCacheKey = datasetId ? `${datasetId}::${cleanKey}` : cleanKey;
+  if (cleanKey && missingPointKeys.has(missCacheKey)) {
+    return fallbackVal;
   }
 
   // 3. Search in datasets
@@ -428,6 +434,13 @@ export function resolveDataPointValue(
     }
   }
 
+  if (cleanKey && datasets && datasets.length > 0) {
+    if (missingPointKeys.size > 10000) {
+      missingPointKeys.clear();
+    }
+    missingPointKeys.add(missCacheKey);
+  }
+
   return fallbackVal;
 }
 
@@ -454,6 +467,8 @@ export function updateScadaPointTelemetry(
   }
 
   globalPointIndex.set(pointKey, newValue);
+  missingPointKeys.delete(pointKey);
+  if (datasetId) missingPointKeys.delete(`${datasetId}::${pointKey}`);
 
   datasets.forEach(ds => {
     if (!datasetId || ds.id === datasetId) {
@@ -616,7 +631,7 @@ export function resolveComponentDisplayPointId(
       }
     }
 
-    const bindStateKey = bindings.state || mapping.stateKey;
+    const bindStateKey = bindings.state || mapping.stateKey || mapping.statusKey;
     if (bindStateKey !== undefined && bindStateKey !== null && bindStateKey !== '') {
       const parsedState = parseScadaPointKey(bindStateKey);
       if (parsedState.pointId > 0) {
@@ -641,6 +656,7 @@ export function resolveComponentDisplayPointId(
     mapping.valueKey,
     bindings.state,
     mapping.stateKey,
+    mapping.statusKey,
     mapping.yc_id,
     mapping.dd_id,
     mapping.yx_id,
@@ -771,15 +787,21 @@ export function getComponentLiveValue(
 
   // 1. Direct fast check using effective display point ID (handles YT->YC, YK->YX, YC, YX, DD)
   if (effective.pointId > 0) {
-    if (effective.channelType === 'dd' && rawDdValues.has(effective.pointId)) {
-      value = rawDdValues.get(effective.pointId);
-    } else if (rawYcValues.has(effective.pointId)) {
-      value = rawYcValues.get(effective.pointId);
-    } else if (rawDdValues.has(effective.pointId)) {
-      value = rawDdValues.get(effective.pointId);
-    }
-    if (rawYxValues.has(effective.pointId)) {
-      state = rawYxValues.get(effective.pointId);
+    if (effective.channelType === 'yx') {
+      if (rawYxValues.has(effective.pointId)) {
+        state = rawYxValues.get(effective.pointId);
+      }
+    } else {
+      if (effective.channelType === 'dd' && rawDdValues.has(effective.pointId)) {
+        value = rawDdValues.get(effective.pointId);
+      } else if (rawYcValues.has(effective.pointId)) {
+        value = rawYcValues.get(effective.pointId);
+      } else if (rawDdValues.has(effective.pointId)) {
+        value = rawDdValues.get(effective.pointId);
+      }
+      if (rawYxValues.has(effective.pointId)) {
+        state = rawYxValues.get(effective.pointId);
+      }
     }
   }
 

@@ -42,6 +42,7 @@ export async function loadScreensFromDisk(): Promise<{
   files: string[];
   source: 'electron' | 'server' | 'local_fallback';
   indexScreen?: { indexScreenName: string; indexScreenId: string };
+  renamedHints?: Record<string, string>;
   error?: string;
 }> {
   // 1. Electron 桌面环境：通过 IPC 直接调用主进程读取本地系统路径
@@ -64,7 +65,8 @@ export async function loadScreensFromDisk(): Promise<{
             count: res.screens.length,
             files: res.files || [],
             source: 'electron',
-            indexScreen
+            indexScreen,
+            renamedHints: res.renamedHints
           };
         }
       } catch (err: any) {
@@ -92,7 +94,8 @@ export async function loadScreensFromDisk(): Promise<{
             count: data.screens.length,
             files: data.files || [],
             source: 'server',
-            indexScreen: data.indexScreen
+            indexScreen: data.indexScreen,
+            renamedHints: data.renamedHints
           };
         }
       }
@@ -231,7 +234,7 @@ export async function saveScreenToDisk(
           oldName: oldName ? String(oldName) : undefined
         });
         if (res && res.success) {
-          upsertScreenInLocalCache(cleanScreen);
+          upsertScreenInLocalCache(cleanScreen, oldName);
           return res;
         }
         return {
@@ -260,7 +263,7 @@ export async function saveScreenToDisk(
     if (response.ok) {
       const data = await response.json();
       if (data && data.success) {
-        upsertScreenInLocalCache(cleanScreen);
+        upsertScreenInLocalCache(cleanScreen, oldName);
       }
       return data;
     }
@@ -269,6 +272,62 @@ export async function saveScreenToDisk(
   } catch (err: any) {
     console.warn('[ScreenFileService] 服务端保存单屏请求失败:', err);
     return { success: false, error: '保存请求失败: ' + (err?.message || err) };
+  }
+}
+
+/**
+ * 直接重命名 graph 目录下的画面 JSON 文件
+ */
+export async function renameScreenOnDisk(
+  oldName: string,
+  newName: string,
+  screenId?: string
+): Promise<{ success: boolean; skipped?: boolean; filename?: string; error?: string }> {
+  const trimmedOld = String(oldName || '').trim();
+  const trimmedNew = String(newName || '').trim();
+  if (!trimmedOld || !trimmedNew) {
+    return { success: false, error: '原名称与新名称不能为空' };
+  }
+
+  if (isElectron()) {
+    if (window.electronAPI?.screens?.rename) {
+      try {
+        return await window.electronAPI.screens.rename({
+          oldName: trimmedOld,
+          newName: trimmedNew,
+          screenId
+        });
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Electron 重命名画面失败' };
+      }
+    }
+    return { success: false, error: '未找到 Electron 重命名接口' };
+  }
+
+  try {
+    const response = await fetch('/api/screens/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ oldName: trimmedOld, newName: trimmedNew, screenId })
+    });
+    if (response.ok) {
+      return await response.json();
+    }
+    const errText = await response.text().catch(() => '');
+    return { success: false, error: `重命名失败: ${response.status} ${errText}` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || '重命名请求失败' };
+  }
+}
+
+/**
+ * 通知其他 Electron 子窗口刷新 graph/ 画面列表
+ */
+export async function notifyScreensUpdatedOnDisk(info?: { screenId?: string; screenName?: string }) {
+  if (isElectron() && window.electronAPI?.screens?.notifyUpdated) {
+    try {
+      await window.electronAPI.screens.notifyUpdated(info);
+    } catch {}
   }
 }
 
@@ -284,7 +343,9 @@ export async function deleteScreenFromDisk(
   if (isElectron()) {
     if (window.electronAPI?.screens?.deleteOne) {
       try {
-        return await window.electronAPI.screens.deleteOne(String(screenName));
+        const res = await window.electronAPI.screens.deleteOne(String(screenName));
+        if (res?.success) removeScreenFromLocalCache(screenName);
+        return res;
       } catch (e: any) {
         return { success: false, error: e?.message };
       }
@@ -298,7 +359,9 @@ export async function deleteScreenFromDisk(
       method: 'DELETE'
     });
     if (response.ok) {
-      return await response.json();
+      const res = await response.json();
+      if (res?.success) removeScreenFromLocalCache(screenName);
+      return res;
     }
   } catch {}
 
@@ -382,24 +445,47 @@ export function saveScreensToLocalCache(screens: ScreenItem[]) {
   saveToLocalCache(screens);
 }
 
-function upsertScreenInLocalCache(screen: ScreenItem) {
+function upsertScreenInLocalCache(screen: ScreenItem, oldName?: string) {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_CACHE_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return;
-    const idx = parsed.findIndex((s: ScreenItem) => s.id === screen.id || s.name === screen.name);
-    if (idx >= 0) {
-      parsed[idx] = screen;
+    const oldLow = oldName ? oldName.trim().toLowerCase() : '';
+    const newLow = screen.name.trim().toLowerCase();
+    const filtered = parsed.filter((s: ScreenItem) => {
+      const sLow = (s.name || '').trim().toLowerCase();
+      if (s.id === screen.id) return false;
+      if (oldLow && sLow === oldLow) return false;
+      if (sLow === newLow) return false;
+      return true;
+    });
+    const idx = parsed.findIndex((s: ScreenItem) => s.id === screen.id || (oldLow && (s.name || '').trim().toLowerCase() === oldLow));
+    if (idx >= 0 && idx <= filtered.length) {
+      filtered.splice(idx, 0, screen);
     } else {
-      parsed.push(screen);
+      filtered.push(screen);
     }
-    saveToLocalCache(parsed);
+    saveToLocalCache(filtered);
+  } catch {}
+}
+
+function removeScreenFromLocalCache(screenName: string) {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    const targetLow = screenName.trim().toLowerCase();
+    saveToLocalCache(parsed.filter((s: ScreenItem) => (s.name || '').trim().toLowerCase() !== targetLow));
   } catch {}
 }
 
 function saveToLocalCache(screens: ScreenItem[]) {
+  if (isElectron()) return;
   try {
-    localStorage.setItem(LOCAL_STORAGE_CACHE_KEY, JSON.stringify(screens));
+    const serialized = JSON.stringify(screens);
+    if (serialized.length > 2 * 1024 * 1024) return;
+    localStorage.setItem(LOCAL_STORAGE_CACHE_KEY, serialized);
   } catch {}
 }

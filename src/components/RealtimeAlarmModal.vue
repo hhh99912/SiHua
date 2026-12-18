@@ -44,6 +44,12 @@ import {
   ScadaAlarmFilterRules
 } from '../utils/scadaTreeData';
 import {
+  requestScadaPrint,
+  ScadaPrintDocument,
+  ScadaPrintColumn,
+  ScadaPrintCellValue
+} from '../utils/printerService';
+import {
   realtimeAlarms,
   realtimeLastSeqId,
   realtimeKnownSeqIds,
@@ -877,9 +883,83 @@ const handleSave = () => {
   document.body.removeChild(link);
 };
 
-// 打印
+// 打印（传递完整筛选结果，彻底摆脱虚拟滚动单页截断）
+const resolvePrintLevelColor = (item: ScadaRealtimeWarnItem): string => {
+  const name = item.level_name || '';
+  if (item.level === 3 || name.includes('事故')) return '#b91c1c';
+  if (item.level === 2 || name.includes('告警')) return '#b45309';
+  if (item.level === 1 || name.includes('提示')) return '#15803d';
+  return '#0f172a';
+};
+
 const handlePrint = () => {
-  window.print();
+  const vis = columnVisibility.value;
+  const columns: ScadaPrintColumn[] = [
+    { key: 'seq', label: '序号', align: 'center', width: '54px', mono: true }
+  ];
+  if (vis.status) columns.push({ key: 'status', label: '状态', align: 'center', width: '64px' });
+  if (vis.level) columns.push({ key: 'level', label: '级别', align: 'center', width: '74px' });
+  if (vis.station) columns.push({ key: 'station', label: '厂站', align: 'left', width: '10%' });
+  if (vis.bay) columns.push({ key: 'bay', label: '间隔', align: 'left', width: '10%' });
+  if (vis.device) columns.push({ key: 'device', label: '设备', align: 'left', width: '10%' });
+  if (vis.key) columns.push({ key: 'key', label: '测点', align: 'left', width: '11%' });
+  if (vis.action) columns.push({ key: 'action', label: '动作语义', align: 'center', width: '74px' });
+  if (vis.type) columns.push({ key: 'type', label: '类型', align: 'center', width: '76px' });
+  if (vis.time) columns.push({ key: 'time', label: '发生时间', align: 'center', width: '146px', mono: true });
+  if (vis.content) columns.push({ key: 'content', label: '告警描述', align: 'left' });
+
+  const allList = filteredAlarms.value || [];
+  const maxPrintRows = 2000;
+  const printList = allList.slice(0, maxPrintRows);
+  const useColor = colorAlarmText.value;
+
+  const rows: Array<Record<string, ScadaPrintCellValue>> = printList.map((a, idx) => {
+    const lvlColor = resolvePrintLevelColor(a);
+    const isAck = a.confirm === 1;
+    const row: Record<string, ScadaPrintCellValue> = {
+      seq: a.seq_id ?? idx + 1,
+      status: {
+        text: isAck ? '已确认' : '未确认',
+        color: isAck ? '#15803d' : '#b91c1c',
+        bold: !isAck
+      },
+      level: {
+        text: a.level_name || '-',
+        color: lvlColor,
+        bold: true
+      },
+      station: a.fac_name || '-',
+      bay: a.bay_name || '-',
+      device: a.dev_name || '-',
+      key: a.key_name || '-',
+      action: a.status_desc || a.val_desc || '-',
+      type: a.type_name || '-',
+      time: a.time || '-',
+      content: {
+        text: getAlarmDisplayContent(a),
+        color: useColor ? lvlColor : '#0f172a'
+      }
+    };
+    return row;
+  });
+
+  const unack = alarmTabStats.value.unackCounts[activeTab.value] ?? 0;
+  const qText = quickSearchText.value.trim();
+  const printDoc: ScadaPrintDocument = {
+    title: '全站实时告警记录清单',
+    subtitle: `分类页签: ${activeTab.value} · 排序: ${sortOrder.value === 'desc' ? '最新置顶' : '时序正序'}${qText ? ` · 检索: ${qText}` : ''}`,
+    metaLeft: `当前筛选共 ${allList.length} 条（未确认 ${unack} 条）${printList.length < allList.length ? ` · 本次预览/打印前 ${printList.length} 条` : ''}`,
+    kind: 'table',
+    columns,
+    rows,
+    emptyText: '当前筛选条件下暂无实时告警记录'
+  };
+
+  requestScadaPrint({
+    title: '全站实时告警打印',
+    landscape: true,
+    document: printDoc
+  });
 };
 
 // 刷新全局未确认数 (供底栏铃铛图标闪烁驱动，直接取自 alarmTabStats，0 耗时)

@@ -87,6 +87,47 @@ let activeAbortController: AbortController | null = null;
 let isDisposed = false;
 let lastPointerClient = { x: 0, y: 0 };
 let pointerBoundEl: HTMLElement | null = null;
+let cachedEffectiveCssZoom = 1;
+let cachedRectDividesByCssZoom: boolean | null = null;
+
+// 特性检测：Chromium <= 127（含凝思 Electron 14 / Chromium 93）下 getBoundingClientRect() 会被祖先 CSS zoom 除小，
+// 而 Chrome 128+ 已按标准返回真实视觉像素。仅在首次调用时探测一次并缓存。
+const doesBoundingRectDivideByCssZoom = (): boolean => {
+  if (cachedRectDividesByCssZoom !== null) return cachedRectDividesByCssZoom;
+  if (typeof document === 'undefined') return false;
+  const root = document.body || document.documentElement;
+  if (!root) return false;
+  const probe = document.createElement('div');
+  probe.style.cssText =
+    'position:fixed;left:-9999px;top:0;width:20px;height:20px;zoom:2;visibility:hidden;pointer-events:none;margin:0;padding:0;border:0;';
+  root.appendChild(probe);
+  const r = probe.getBoundingClientRect();
+  const ow = probe.offsetWidth || 20;
+  root.removeChild(probe);
+  cachedRectDividesByCssZoom = ow > 0 && r.width > 0 && Math.abs(r.width / ow - 1) < 0.25;
+  return cachedRectDividesByCssZoom;
+};
+
+const getEffectiveCssZoom = (el: HTMLElement | null): number => {
+  if (typeof window === 'undefined' || !el) return 1;
+  let total = 1;
+  let cur: HTMLElement | null = el;
+  while (cur && cur.nodeType === 1) {
+    const raw = (window.getComputedStyle(cur) as CSSStyleDeclaration & { zoom?: string }).zoom;
+    if (raw && raw !== 'normal') {
+      const z = raw.endsWith('%') ? parseFloat(raw) / 100 : parseFloat(raw);
+      if (Number.isFinite(z) && z > 0) {
+        total *= z;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return total;
+};
+
+const refreshEffectiveCssZoom = () => {
+  cachedEffectiveCssZoom = getEffectiveCssZoom(chartRef.value);
+};
 
 interface ChartHoverTipItem {
   typeLabel: string;
@@ -132,24 +173,45 @@ const syncPointerToChartCoords = (e: MouseEvent) => {
   if (!el) return;
   const rect = el.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
-  const w = el.clientWidth || rect.width;
-  const h = el.clientHeight || rect.height;
-  // 关键修复：CSS zoom / transform 缩放下直接将 clientX/clientY 映射到 SVG 内部精确坐标，彻底消除悬浮偏移
-  (e as any).zrX = ((e.clientX - rect.left) * w) / rect.width;
-  (e as any).zrY = ((e.clientY - rect.top) * h) / rect.height;
+
+  // 还原真实视觉视口矩形：Chromium 93 下 rect.left/top/width/height 被 EffectiveZoom 除过，需乘回以对齐 clientX/clientY
+  const cssZoom = doesBoundingRectDivideByCssZoom() ? cachedEffectiveCssZoom : 1;
+  const visualLeft = rect.left * cssZoom;
+  const visualTop = rect.top * cssZoom;
+  const visualWidth = rect.width * cssZoom;
+  const visualHeight = rect.height * cssZoom;
+
+  const w = el.clientWidth || visualWidth;
+  const h = el.clientHeight || visualHeight;
+  (e as any).zrX = ((e.clientX - visualLeft) * w) / visualWidth;
+  (e as any).zrY = ((e.clientY - visualTop) * h) / visualHeight;
 };
 
 const clearHoverTip = () => {
   hoverTip.value = null;
 };
 
-const POINTER_SYNC_EVENTS = ['pointermove', 'mousemove', 'pointerdown', 'mousedown', 'mouseup', 'click'] as const;
+const POINTER_SYNC_EVENTS = [
+  'pointermove',
+  'mousemove',
+  'pointerdown',
+  'mousedown',
+  'pointerup',
+  'mouseup',
+  'click',
+  'dblclick',
+  'contextmenu',
+  'wheel',
+  'mousewheel'
+] as const;
 
 const detachPointerSync = () => {
   if (!pointerBoundEl) return;
   POINTER_SYNC_EVENTS.forEach(evt => {
     pointerBoundEl!.removeEventListener(evt, syncPointerToChartCoords as EventListener, true);
   });
+  pointerBoundEl.removeEventListener('pointerenter', refreshEffectiveCssZoom, true);
+  pointerBoundEl.removeEventListener('mouseenter', refreshEffectiveCssZoom, true);
   pointerBoundEl.removeEventListener('mouseleave', clearHoverTip);
   pointerBoundEl = null;
 };
@@ -158,9 +220,12 @@ const attachPointerSync = (el: HTMLElement | null) => {
   if (pointerBoundEl === el) return;
   detachPointerSync();
   if (!el) return;
+  refreshEffectiveCssZoom();
   POINTER_SYNC_EVENTS.forEach(evt => {
     el.addEventListener(evt, syncPointerToChartCoords as EventListener, { capture: true, passive: true });
   });
+  el.addEventListener('pointerenter', refreshEffectiveCssZoom, { capture: true, passive: true });
+  el.addEventListener('mouseenter', refreshEffectiveCssZoom, { capture: true, passive: true });
   el.addEventListener('mouseleave', clearHoverTip);
   pointerBoundEl = el;
 };
@@ -937,6 +1002,7 @@ onMounted(() => {
             if (!isDisposed && chartRef.value && chartInstance) {
               try {
                 measureHostScale();
+                refreshEffectiveCssZoom();
                 const nextW = chartRef.value.clientWidth || 360;
                 if (nextW !== chartWidth.value) {
                   chartWidth.value = nextW;
@@ -969,6 +1035,7 @@ watch(
     nextTick(() => {
       if (isDisposed || !chartRef.value || !chartInstance) return;
       try {
+        refreshEffectiveCssZoom();
         const nextW = chartRef.value.clientWidth || 360;
         chartWidth.value = nextW;
         updateChart();

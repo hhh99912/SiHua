@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, watch, onMounted } from 'vue';
 import { 
   X, 
   User, 
@@ -11,7 +11,18 @@ import {
   ChevronDown,
   LogIn
 } from 'lucide-vue-next';
-import { currentUser, isLoggedIn, loginUser, logoutUser, PRESET_USERS } from '../utils/auth';
+import {
+  currentUser,
+  isLoggedIn,
+  loginUser,
+  logoutUser,
+  scadaUserList,
+  isUsersLoading,
+  isUsingFallbackUsers,
+  usersLoadError,
+  initScadaUsers,
+  ensureScadaUsersLoaded
+} from '../utils/auth';
 
 interface Props {
   notice?: string;
@@ -29,12 +40,35 @@ const emit = defineEmits<{
   (e: 'logout'): void;
 }>();
 
-const userList = computed(() => PRESET_USERS);
+const userList = computed(() => scadaUserList.value);
 const selectedUsername = ref(
   isLoggedIn.value && currentUser.value.username
     ? currentUser.value.username
-    : PRESET_USERS[0].username
+    : (scadaUserList.value[0]?.username || '')
 );
+
+watch(
+  userList,
+  (list) => {
+    if (!list.length) return;
+    if (isLoggedIn.value && currentUser.value.username) {
+      const cur = list.find((u) => u.username === currentUser.value.username);
+      if (cur && !selectedUsername.value) {
+        selectedUsername.value = cur.username;
+        return;
+      }
+    }
+    if (!selectedUsername.value || !list.some((u) => u.username === selectedUsername.value)) {
+      selectedUsername.value = list[0].username;
+    }
+  },
+  { immediate: true }
+);
+
+onMounted(() => {
+  ensureScadaUsersLoaded();
+});
+
 const password = ref('');
 const showPassword = ref(false);
 const errorMessage = ref('');
@@ -48,33 +82,36 @@ const handleLogin = () => {
   }
 
   isSubmitting.value = true;
-  setTimeout(() => {
+  setTimeout(async () => {
     const res = loginUser(selectedUsername.value, password.value);
-    isSubmitting.value = false;
     if (res.success) {
       if (typeof window !== 'undefined' && (window as any).electronAPI?.userLoggedIn) {
         try {
-          (window as any).electronAPI.userLoggedIn(currentUser.value);
+          const plainUser = JSON.parse(JSON.stringify(currentUser.value));
+          await (window as any).electronAPI.userLoggedIn(plainUser);
         } catch {}
       }
+      isSubmitting.value = false;
       emit('success');
       emit('close');
     } else {
+      isSubmitting.value = false;
       errorMessage.value = res.message;
     }
   }, 150);
 };
 
-const handleLogoutToGuest = () => {
+const handleLogoutToGuest = async () => {
   logoutUser();
   if (typeof window !== 'undefined' && (window as any).electronAPI?.userLoggedIn) {
     try {
-      (window as any).electronAPI.userLoggedIn(currentUser.value);
+      const plainUser = JSON.parse(JSON.stringify(currentUser.value));
+      await (window as any).electronAPI.userLoggedIn(plainUser);
     } catch {}
   }
   if (typeof window !== 'undefined' && (window as any).electronAPI?.sendUserAction) {
     try {
-      (window as any).electronAPI.sendUserAction('logout');
+      await (window as any).electronAPI.sendUserAction('logout');
     } catch {}
   }
   emit('logout');
@@ -130,22 +167,36 @@ const handleCloseModal = () => {
       <!-- Form Inputs -->
       <form @submit.prevent="handleLogin" class="p-6 space-y-4">
         <div>
-          <label class="block text-sm font-bold text-black mb-1.5">
-            选择用户
-          </label>
+          <div class="flex items-center justify-between mb-1.5">
+            <label class="block text-sm font-bold text-black">
+              选择用户
+            </label>
+            <button
+              v-if="(userList.length === 0 || isUsingFallbackUsers) && !isUsersLoading"
+              type="button"
+              @click="initScadaUsers(true)"
+              class="text-xs font-medium text-sky-700 hover:text-sky-900 underline cursor-pointer"
+            >
+              重新获取用户
+            </button>
+          </div>
           <div class="relative">
             <User class="w-4 h-4 text-slate-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <select
               v-model="selectedUsername"
-              class="w-full appearance-none bg-white border border-[#b8ad96] hover:border-sky-600 pl-9 pr-9 py-2.5 text-sm font-medium text-black focus:border-sky-700 focus:outline-hidden transition-colors cursor-pointer"
+              :disabled="userList.length === 0"
+              class="w-full appearance-none bg-white border border-[#b8ad96] hover:border-sky-600 pl-9 pr-9 py-2.5 text-sm font-medium text-black focus:border-sky-700 focus:outline-hidden transition-colors cursor-pointer disabled:bg-slate-100 disabled:cursor-not-allowed"
             >
+              <option v-if="userList.length === 0" value="" disabled>
+                {{ isUsersLoading ? '正在加载用户列表...' : (usersLoadError || '暂无可用用户') }}
+              </option>
               <option
                 v-for="u in userList"
-                :key="u.username"
+                :key="u.id"
                 :value="u.username"
                 class="bg-white text-black py-1.5 font-medium"
               >
-                {{ u.name }}
+                {{ u.userAlias || u.userName || u.name }}
               </option>
             </select>
             <ChevronDown class="w-4 h-4 text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />

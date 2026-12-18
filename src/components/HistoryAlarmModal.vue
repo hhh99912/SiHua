@@ -24,6 +24,12 @@ import {
   SCADA_HISTORY_LEVEL_DICT,
   SCADA_HISTORY_TABLE_DICT
 } from '../utils/scadaClient';
+import {
+  requestScadaPrint,
+  ScadaPrintDocument,
+  ScadaPrintColumn,
+  ScadaPrintCellValue
+} from '../utils/printerService';
 
 interface Props {
   visible?: boolean;
@@ -960,7 +966,57 @@ const handleExportCsv = () => {
 };
 
 const handlePrint = () => {
-  window.print();
+  const columns: ScadaPrintColumn[] = [
+    { key: 'index', label: '序号', align: 'center', width: '54px', mono: true },
+    { key: 'time', label: '时间', align: 'center', width: '146px', mono: true },
+    { key: 'msec', label: '毫秒', align: 'center', width: '48px', mono: true },
+    { key: 'tableName', label: '类型表名', align: 'center', width: '104px' },
+    { key: 'level', label: '等级', align: 'center', width: '74px' },
+    { key: 'content', label: '告警内容', align: 'left' },
+    { key: 'operator', label: '操作员/机器', align: 'left', width: '115px' }
+  ];
+
+  const allList = loadedRecords.value || [];
+  const maxPrintRows = 2000;
+  const printList = allList.slice(0, maxPrintRows);
+
+  const rows: Array<Record<string, ScadaPrintCellValue>> = printList.map((item, idx) => {
+    const lvl = resolveLevelInfo(item);
+    const lvlColor = lvl.level === 3 ? '#b91c1c' : lvl.level === 2 ? '#b45309' : '#15803d';
+    return {
+      index: item.index ?? idx + 1,
+      time: item.time || '-',
+      msec: item.msec ?? 0,
+      tableName: item.table_name || '-',
+      level: {
+        text: lvl.name,
+        color: lvlColor,
+        bold: true
+      },
+      content: {
+        text: item.content || '-',
+        color: lvl.level === 3 ? '#b91c1c' : lvl.level === 2 ? '#92400e' : '#0f172a',
+        bold: lvl.level === 3
+      },
+      operator: formatOperatorHost(item)
+    };
+  });
+
+  const printDoc: ScadaPrintDocument = {
+    title: '历史告警检索报告',
+    subtitle: `检索时段: ${startDate.value} ~ ${endDate.value} · 类型: ${typeSummaryText.value}`,
+    metaLeft: `已检索共 ${allList.length} 条记录（当前列表第 ${currentPage.value}/${totalPages.value} 页，每页 ${pageSize.value} 条）${printList.length < allList.length ? ` · 本次预览/打印前 ${printList.length} 条` : ''}`,
+    kind: 'table',
+    columns,
+    rows,
+    emptyText: '暂无历史告警记录（请先执行检索或调整筛选条件）'
+  };
+
+  requestScadaPrint({
+    title: '历史告警检索打印',
+    landscape: true,
+    document: printDoc
+  });
 };
 
 // ============================================================================

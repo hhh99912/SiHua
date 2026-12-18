@@ -28,9 +28,9 @@ const variant = computed(() => style.value.buttonVariant || 'outline');
 const colorTheme = computed(() => style.value.buttonColorTheme || 'cyan');
 const action = computed(() => props.component.data?.action);
 
-// 1. 用户自定义字体颜色
+// 1. 用户自定义字体颜色（线色修改同步作用于字体颜色，与文本框保持一致）
 const effectiveTextColor = computed(() => {
-  return style.value.textColor || style.value.color || customProps.value.textColor || customProps.value.color || '';
+  return style.value.textColor || style.value.color || customProps.value.textColor || customProps.value.color || style.value.stroke || '';
 });
 
 // 2. 用户自定义背景底色
@@ -38,9 +38,9 @@ const effectiveBgColor = computed(() => {
   return style.value.fill || style.value.backgroundColor || style.value.bgColor || customProps.value.bgColor || customProps.value.fill || '';
 });
 
-// 3. 用户自定义描边颜色与粗细
+// 3. 用户自定义描边颜色与粗细（仅由显式 borderColor 控制）
 const effectiveBorderColor = computed(() => {
-  return style.value.stroke || style.value.borderColor || customProps.value.borderColor || '';
+  return style.value.borderColor || customProps.value.borderColor || '';
 });
 
 const effectiveBorderWidth = computed(() => {
@@ -103,18 +103,18 @@ const triggerAction = () => {
     justTriggered.value = false;
   }, 800);
 
-  // 1. Direct screen jump priority
-  const targetId = customProps.value.targetScreenId || action.value?.targetScreenId;
-  if (targetId) {
-    emit('jump:screen', targetId);
-    window.dispatchEvent(new CustomEvent('datav:jump:screen', { detail: targetId }));
+  // 1. Direct screen jump priority (优先按画面名称跳转，兼容旧工程 targetScreenId)
+  const targetName = String(customProps.value.targetScreenName || action.value?.targetScreenName || '').trim();
+  const targetId = String(customProps.value.targetScreenId || action.value?.targetScreenId || '').trim();
+  const jumpTarget = targetName || targetId;
+  if (jumpTarget) {
+    emit('jump:screen', jumpTarget);
     return;
   }
 
   if (action.value) {
-    if (isJumpAction.value && action.value.targetScreenId) {
-      emit('jump:screen', action.value.targetScreenId);
-      window.dispatchEvent(new CustomEvent('datav:jump:screen', { detail: action.value.targetScreenId }));
+    if (isJumpAction.value && jumpTarget) {
+      emit('jump:screen', jumpTarget);
       return;
     } else if (action.value.type === 'dispatch-command') {
       window.dispatchEvent(new CustomEvent('datav:command', { 
@@ -130,17 +130,17 @@ const triggerAction = () => {
   // 单击不要触发遥控遥调，工业控制统一由右键上下文菜单核实后执行
 };
 
-const handlePointerDown = () => {
+const handlePointerDown = (e: PointerEvent) => {
   if (!props.previewMode) return;
+  if (e.ctrlKey || e.button !== 0) return;
   isPressed.value = true;
 };
 
-const handlePointerUp = () => {
+const handleButtonClick = (e: MouseEvent) => {
   if (!props.previewMode) return;
-  if (isPressed.value) {
-    isPressed.value = false;
-    triggerAction();
-  }
+  if (e.ctrlKey) return;
+  isPressed.value = false;
+  triggerAction();
 };
 
 const handlePointerEnter = () => {
@@ -257,7 +257,7 @@ const themeStyleMap = computed(() => {
       boxSizing: 'border-box'
     }"
     @pointerdown="handlePointerDown"
-    @pointerup="handlePointerUp"
+    @click.stop="handleButtonClick"
     @pointerleave="isPressed = false; isHovered = false"
     @pointerenter="handlePointerEnter"
   >
